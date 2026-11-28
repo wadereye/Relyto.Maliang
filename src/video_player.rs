@@ -8,8 +8,52 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+fn convert_rgb32_frame(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: i32,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("视频尺寸无效".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "视频尺寸过大".to_string())?;
+    let src_stride = stride.unsigned_abs() as usize;
+    if stride == 0 || src_stride < row_bytes {
+        return Err("视频 stride 无效".into());
+    }
+    let height_usize = height as usize;
+    let out_len = row_bytes
+        .checked_mul(height_usize)
+        .ok_or_else(|| "视频尺寸过大".to_string())?;
+    let required = src_stride
+        .checked_mul(height_usize)
+        .ok_or_else(|| "视频 stride 过大".to_string())?;
+    if required > src.len() {
+        return Err("视频帧缓冲区长度不足".into());
+    }
+    let mut rgba = vec![0u8; out_len];
+    for y in 0..height_usize {
+        let src_y = if stride < 0 { height_usize - 1 - y } else { y };
+        let src_off = src_y * src_stride;
+        let dst_off = y * row_bytes;
+        for x in 0..width as usize {
+            let si = src_off + x * 4;
+            let di = dst_off + x * 4;
+            rgba[di] = src[si + 2];
+            rgba[di + 1] = src[si + 1];
+            rgba[di + 2] = src[si];
+            rgba[di + 3] = if src[si + 3] == 0 { 255 } else { src[si + 3] };
+        }
+    }
+    Ok(rgba)
+}
+
 #[cfg(windows)]
 mod imp {
+    use super::convert_rgb32_frame;
     use std::path::Path;
     use std::sync::Once;
     use windows::core::{GUID, PCWSTR, PROPVARIANT};
@@ -42,6 +86,7 @@ mod imp {
         reader: IMFSourceReader,
         width: u32,
         height: u32,
+        stride: i32,
         duration_100ns: i64,
         frame_rate: f64,
         cur_100ns: i64,
@@ -111,6 +156,9 @@ mod imp {
             if w == 0 || h == 0 {
                 return Err("无法获取视频尺寸".into());
             }
+            let stride = native
+                .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                .map_err(|e| format!("GetUINT32 DEFAULT_STRIDE: {e}"))? as i32;
 
             let (num, den) = native
                 .GetUINT64(&MF_MT_FRAME_RATE)
@@ -138,6 +186,7 @@ mod imp {
                 reader,
                 width: w,
                 height: h,
+                stride,
                 duration_100ns,
                 frame_rate,
                 cur_100ns: 0,
@@ -255,38 +304,13 @@ mod imp {
                 .Lock(&mut ptr, None, Some(&mut len))
                 .map_err(|e| format!("Lock: {e}"))?;
             let slice = std::slice::from_raw_parts(ptr, len as usize);
-            // RGB32 from MF is BGRA (bottom-up possible, but with video processing usually top-down)
-            // Convert BGRA -> RGBA
-            let mut rgba = vec![0u8; (self.width * self.height * 4) as usize];
-            let stride = (self.width * 4) as usize;
-            let src_stride = stride;
-            // MF RGB32 is often bottom-up (negative stride). Detect by buffer size vs expected.
-            let expected = stride * self.height as usize;
-            let bottom_up = len as usize >= expected; // default treat as bottom-up for RGB32
-            for y in 0..self.height as usize {
-                let src_y = if bottom_up {
-                    self.height as usize - 1 - y
-                } else {
-                    y
-                };
-                let src_off = src_y * src_stride;
-                let dst_off = y * stride;
-                if src_off + stride > slice.len() || dst_off + stride > rgba.len() {
-                    continue;
+            let rgba = match convert_rgb32_frame(slice, self.width, self.height, self.stride) {
+                Ok(rgba) => rgba,
+                Err(e) => {
+                    let _ = buffer.Unlock();
+                    return Err(e);
                 }
-                for x in 0..self.width as usize {
-                    let si = src_off + x * 4;
-                    let di = dst_off + x * 4;
-                    let b = slice[si];
-                    let g = slice[si + 1];
-                    let r = slice[si + 2];
-                    let a = slice[si + 3];
-                    rgba[di] = r;
-                    rgba[di + 1] = g;
-                    rgba[di + 2] = b;
-                    rgba[di + 3] = if a == 0 { 255 } else { a };
-                }
-            }
+            };
             let _ = buffer.Unlock();
             Ok(Some((rgba, self.width, self.height)))
         }
@@ -603,5 +627,40 @@ impl VideoPlayer {
     }
     pub fn read_frame(&mut self) -> Result<Option<(Vec<u8>, u32, u32)>, String> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn positive_stride_keeps_top_down_rows_and_skips_padding() {
+        let src = [
+            0, 0, 255, 255, 0, 255, 0, 255, 9, 9, 9, 9,
+            255, 0, 0, 255, 255, 255, 255, 255, 9, 9, 9, 9,
+        ];
+        let want = [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        assert_eq!(super::convert_rgb32_frame(&src, 2, 2, 12).unwrap(), want);
+    }
+
+    #[test]
+    fn negative_stride_reverses_bottom_up_rows_and_skips_padding() {
+        let src = [
+            255, 0, 0, 255, 255, 255, 255, 255, 9, 9, 9, 9,
+            0, 0, 255, 255, 0, 255, 0, 255, 9, 9, 9, 9,
+        ];
+        let want = [
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        assert_eq!(super::convert_rgb32_frame(&src, 2, 2, -12).unwrap(), want);
+    }
+
+    #[test]
+    fn short_buffer_is_rejected() {
+        let src = [0; 20];
+        assert!(super::convert_rgb32_frame(&src, 2, 2, 12).is_err());
     }
 }
