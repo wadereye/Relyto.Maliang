@@ -657,13 +657,28 @@ fn main() -> eframe::Result {
             .with_icon(Arc::new(window_icon())),
         ..Default::default()
     };
-    eframe::run_native(
+    let shutdown = Arc::new(app::Shutdown::new());
+    let app_shutdown = shutdown.clone();
+    let app_store = store.clone();
+    let result = eframe::run_native(
         "Relyto.Maliang",
         options,
-        Box::new(|cc| {
-            let mut app = app::App::new(cc, store.clone());
+        Box::new(move |cc| {
+            let mut app = app::App::new(cc, app_store.clone());
+            app.set_shutdown(app_shutdown.clone());
             app.start_initial_tasks(cc.egui_ctx.clone());
             Ok(Box::new(app))
         }),
-    )
+    );
+    let exit_code = match result {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("{err}");
+            1
+        }
+    };
+    // on_exit 未跑到的错误路径也必须有界刷写;正常路径只执行一次。
+    shutdown.flush_store(&store);
+    // 收尾已完成;跳过可能等待后台线程的析构,直接释放进程与单实例锁。
+    std::process::exit(exit_code);
 }

@@ -308,22 +308,20 @@ pub fn spawn_device_watcher(ctx: egui::Context) -> DeviceWatcher {
 }
 
 impl DeviceWatcher {
-    /// 停止监听并回收线程。
+    /// 停止监听并通知线程退出。
     pub fn stop(mut self) {
         self.shutdown();
     }
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        // 清掉全局 Sender:窗口线程已退出,不该再往这个 channel 发事件。
-        if let Ok(mut g) = EVENT_TX.lock() {
+        let _ = self.handle.take();
+        // 停止后不再向 UI 发送设备事件。
+        if let Ok(mut g) = EVENT_TX.try_lock() {
             *g = None;
         }
         // 同步清掉全局 ctx,避免向已停用的监听器上下文请求重绘。
-        if let Ok(mut g) = EVENT_CTX.lock() {
+        if let Ok(mut g) = EVENT_CTX.try_lock() {
             *g = None;
         }
     }
@@ -367,6 +365,51 @@ pub fn spawn_device_watcher(_ctx: egui::Context) -> DeviceWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_does_not_wait_for_slow_device_thread_or_global_locks() {
+        let previous_tx = EVENT_TX.lock().unwrap().clone();
+        let previous_ctx = EVENT_CTX.lock().unwrap().clone();
+        let (_tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = DeviceWatcher {
+            stop: stop.clone(),
+            rx,
+            handle: Some(std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3))
+            })),
+        };
+        let tx_guard = EVENT_TX.lock().unwrap();
+        let ctx_guard = EVENT_CTX.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            watcher.stop();
+            let _ = done_tx.send(());
+        });
+        let started = std::time::Instant::now();
+        let prompt = done_rx
+            .recv_timeout(std::time::Duration::from_millis(250))
+            .is_ok();
+        drop(ctx_guard);
+        drop(tx_guard);
+        let finished = if prompt {
+            true
+        } else {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .is_ok()
+        };
+        worker.join().unwrap();
+        *EVENT_TX.lock().unwrap() = previous_tx;
+        *EVENT_CTX.lock().unwrap() = previous_ctx;
+        assert!(stop.load(Ordering::Relaxed), "关闭必须通知设备线程");
+        assert!(prompt, "关闭不能等待设备消息线程或全局锁");
+        assert!(finished, "释放全局锁后关闭必须完成");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "关闭不能等待设备消息线程"
+        );
+    }
 
     /// `DBT_DEVNODES_CHANGED` 恒成立(总闸事件)。
     #[test]

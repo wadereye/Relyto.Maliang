@@ -567,6 +567,12 @@ impl AiSched {
         }
     }
 
+    /// 停止取批并唤醒暂停中的 worker;不等待当前批结束。
+    pub fn stop(&self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.gate.set(false);
+    }
+
     /// 暂停取批,已在处理的当前批会跑完。
     pub fn pause(&self) {
         self.gate.set(true);
@@ -635,11 +641,8 @@ impl AiSched {
 
 impl Drop for AiSched {
     fn drop(&mut self) {
-        self.quit.store(true, Ordering::Relaxed);
-        self.gate.set(false);
-        for h in self.handles.drain(..) {
-            let _ = h.join();
-        }
+        self.stop();
+        self.handles.clear();
     }
 }
 
@@ -647,6 +650,42 @@ impl Drop for AiSched {
 mod tests {
     use super::*;
     use crate::ai_queue::{self, Stage};
+
+    #[test]
+    fn stop_signals_workers_without_dropping_scheduler() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let scheduler = AiSched {
+            gate: Arc::new(Gate::new(true)),
+            quit: quit.clone(),
+            busy: Arc::new(Busy::new()),
+            releases: Vec::new(),
+            handles: Vec::new(),
+            stats: Mutex::new(None),
+        };
+        scheduler.stop();
+        assert!(quit.load(Ordering::Relaxed), "停止必须通知 AI 线程");
+        assert!(!scheduler.is_paused(), "停止必须唤醒暂停中的 worker");
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_running_worker() {
+        let quit = Arc::new(AtomicBool::new(false));
+        let scheduler = AiSched {
+            gate: Arc::new(Gate::new(true)),
+            quit: quit.clone(),
+            busy: Arc::new(Busy::new()),
+            releases: Vec::new(),
+            handles: vec![std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)))],
+            stats: Mutex::new(None),
+        };
+        let started = std::time::Instant::now();
+        drop(scheduler);
+        assert!(quit.load(Ordering::Relaxed), "关闭必须通知 AI 线程");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "关闭不能等待当前 AI 批次"
+        );
+    }
 
     #[test]
     fn gate_blocks_and_resumes() {

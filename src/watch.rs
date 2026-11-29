@@ -128,6 +128,20 @@ pub struct Watcher {
     pub mode: Arc<AtomicU8>,
     /// 有变化并完成增量扫描时发送汇总文案。
     pub events: mpsc::Receiver<String>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watcher {
+    /// 通知后台线程退出,不等待当前文件系统调用返回。
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// 模式在 `Watcher.mode` 中的编码(原子字节,便于跨线程读)。
@@ -142,6 +156,8 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
     let (tx, rx) = mpsc::channel();
     let mode = Arc::new(AtomicU8::new(MODE_EVENT));
     let mode2 = mode.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
     std::thread::spawn(move || {
         // ---- 建立事件源(降级门控:目录变更事件源的"拿不到就轮询") ----
         // fswatch 已在内部做 800ms 去抖和改名配对;这里拿到的批次里
@@ -160,6 +176,9 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
             let mut roots = store.list_watched();
             let mut roots_at = std::time::Instant::now();
             loop {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
                 if roots_at.elapsed() >= Duration::from_secs(5) {
                     roots = store.list_watched();
                     roots_at = std::time::Instant::now();
@@ -184,6 +203,9 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
                 // **基线比对兜底**仍按 120s 周期做(见下面的 poll 计时)。
                 match fsw.recv_batch(Duration::from_millis(1000)) {
                     Ok(items) => {
+                        if stop2.load(Ordering::SeqCst) {
+                            break;
+                        }
                         if !on.load(Ordering::SeqCst) {
                             base.clear();
                             continue;
@@ -238,6 +260,9 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
                         last_poll = std::time::Instant::now();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if stop2.load(Ordering::SeqCst) {
+                            break;
+                        }
                         // 1s 未收到事件 → 检查是否到了 120s 的基线比对周期。
                         // (短暂超时是常态,不代表出问题了)
                         if last_poll.elapsed() < Duration::from_secs(120) {
@@ -270,6 +295,9 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
             let mut base: HashMap<PathBuf, Vec<(String, i64, u64)>> = HashMap::new();
             let mut last_poll = std::time::Instant::now();
             loop {
+                if stop2.load(Ordering::SeqCst) {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(1000));
                 if last_poll.elapsed() < Duration::from_secs(30) {
                     continue;
@@ -291,7 +319,11 @@ pub fn spawn(store: Arc<Store>, on: Arc<AtomicBool>, ctx: egui::Context) -> Watc
             }
         }
     });
-    Watcher { mode, events: rx }
+    Watcher {
+        mode,
+        events: rx,
+        stop,
+    }
 }
 
 /// 计算监听集合的增删(可测的纯逻辑)。
@@ -565,6 +597,22 @@ fn l1_gone(paths: &[String]) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_watcher_disconnects_events() {
+        let store = Arc::new(Store::open_mem().unwrap());
+        let watcher = spawn(
+            store,
+            Arc::new(AtomicBool::new(true)),
+            egui::Context::default(),
+        );
+        let rx = &watcher.events;
+        watcher.stop();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[test]
     fn snapshot_and_diff() {

@@ -5,7 +5,8 @@ use eframe::egui;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 mod editor;
 use editor::{EditorTab, Histogram};
@@ -453,7 +454,68 @@ struct AnimState {
     frame: usize,
 }
 
+const GUI_SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
+
+pub struct Shutdown {
+    timeout: Duration,
+    deadline: OnceLock<Instant>,
+    watchdog: AtomicBool,
+    flush_started: AtomicBool,
+}
+
+impl Shutdown {
+    pub fn new() -> Self {
+        Self::with_timeout(GUI_SHUTDOWN_BUDGET)
+    }
+
+    #[cfg(test)]
+    fn with_timeout(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: OnceLock::new(),
+            watchdog: AtomicBool::new(false),
+            flush_started: AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&self) -> Duration {
+        let now = Instant::now();
+        let deadline = *self
+            .deadline
+            .get_or_init(|| now.checked_add(self.timeout).unwrap_or(now));
+        deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn arm_forced_exit(&self) {
+        self.arm_forced_exit_with(0, |code| {
+            std::process::exit(code);
+        });
+    }
+
+    fn arm_forced_exit_with(&self, code: i32, force_exit: impl FnOnce(i32) + Send + 'static) {
+        if self.watchdog.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let remaining = self.begin();
+        std::thread::spawn(move || {
+            std::thread::sleep(remaining);
+            force_exit(code);
+        });
+    }
+
+    pub fn flush_store(&self, store: &Store) {
+        if self.flush_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let remaining = self.begin();
+        if remaining.is_zero() || !store.close_write_queue(remaining) {
+            eprintln!("退出前数据库刷写未在预算内完成");
+        }
+    }
+}
+
 pub struct App {
+    shutdown: Arc<Shutdown>,
     store: Arc<Store>,
     rows: Vec<PhotoRow>,
     months: Vec<(String, Vec<usize>, bool)>,
@@ -581,7 +643,6 @@ pub struct App {
     about_cache: egui_commonmark::CommonMarkCache,
     show_shortcuts: bool,
     show_license: bool,
-    eula_accepted: bool,
     help_open: bool,
     help_topic: usize,
     help_query: String,
@@ -623,10 +684,8 @@ pub struct App {
     uid_input: String,
     /// uid64 查找结果 (Ok=路径 / Err=原因)。
     uid_lookup_result: Option<Result<String, String>>,
-    /// 监听文件夹:开关 + 变化消息。
-    watch_rx: Option<mpsc::Receiver<String>>,
-    /// 监听模式(事件驱动 / 降级轮询)—— 供 UI 展示。
-    watch_mode: Option<Arc<std::sync::atomic::AtomicU8>>,
+    /// 监听文件夹:运行状态、模式与变化消息。
+    watcher: Option<crate::watch::Watcher>,
     watch_on: Arc<AtomicBool>,
     /// 滚动限速器(位移阻尼)。
     /// 滚动时按整形后的速度调节"本帧允许解码的缩略图数量",
@@ -1076,6 +1135,8 @@ pub struct App {
     frame_dirs: Vec<String>,
     /// `frame_dirs` 的去重键(大写归一路径)。
     frame_dirs_seen: std::collections::HashSet<String>,
+    /// 启动时置前的目录,显式导航后清空。
+    startup_dirs: Vec<String>,
     // —— 单图编辑视图(左工具 / 中预览 / 右属性)——
     /// 左栏工具分类页。
     editor_tab: EditorTab,
@@ -2105,6 +2166,42 @@ const MAX_ADOPT_QUEUE: usize = 256;
 /// 一帧最多上报几个「屏幕上的目录」给后台 worker(显示优先的清单长度上限)。
 const MAX_VISIBLE_DIRS: usize = 32;
 
+/// 启动缩略图优先清单:桌面、文档、图片。
+fn startup_thumbnail_dirs() -> Vec<String> {
+    crate::win::shell_shortcuts()
+        .into_iter()
+        .take(3)
+        .filter_map(|(_, path)| path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// 合并启动优先目录与本帧可见目录,保留顺序并去重。
+fn frame_visible_dirs(startup: &[String], frame: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(startup.len() + frame.len());
+    let mut seen = std::collections::HashSet::new();
+    for dir in startup.iter().chain(frame) {
+        if dir.is_empty() || out.len() >= MAX_VISIBLE_DIRS {
+            continue;
+        }
+        let key = crate::db::norm_dir(dir).to_ascii_uppercase();
+        if seen.insert(key) {
+            out.push(dir.clone());
+        }
+    }
+    out
+}
+
+/// 显式导航改由所选目录优先,并结束启动优先级。
+fn navigation_visible_dirs(startup: &mut Vec<String>, dir: &str) -> Vec<String> {
+    startup.clear();
+    if dir.is_empty() {
+        Vec::new()
+    } else {
+        vec![dir.to_string()]
+    }
+}
+
 /// 把任意长宽比的缩略图裁成正方形(取中间部分)。
 /// 图库的网格不再用它(保留宽高比),但放大态的预览格仍需要方图。
 fn cover_uv([tw, th]: [usize; 2]) -> egui::Rect {
@@ -2506,13 +2603,8 @@ const ICON_DARK: &[(&str, &[u8])] = &[
 /// 内置更新日志全文,「帮助 > 关于」里以 Markdown 渲染。
 const CHANGELOG_MD: &str = include_str!("../CHANGELOG.md");
 
-/// 内置许可协议全文,帮助窗口与首启确认共用。
+/// 内置许可协议全文,帮助窗口中查看。
 const LICENSE_TEXT: &str = include_str!("../LICENSE");
-
-/// 仅明确写入 1 时视为已同意许可协议。
-fn eula_accepted_of(v: Option<String>) -> bool {
-    v.as_deref() == Some("1")
-}
 
 pub struct HelpDoc {
     pub title: &'static str,
@@ -3028,7 +3120,6 @@ impl App {
             .get_setting("show_overflow")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let eula_accepted = eula_accepted_of(store.get_setting("eula_accepted"));
         // 邮件默认尺寸从设置读(选项 > 电子邮件;默认 1024)。
         let email_size = crate::share::ShareSize::from_px(
             store
@@ -3047,6 +3138,7 @@ impl App {
         #[cfg(feature = "ai")]
         let face_scope_common = crate::faces::scan_scope_common(&store);
         Self {
+            shutdown: Arc::new(Shutdown::new()),
             store,
             rows: Vec::new(),
             months: Vec::new(),
@@ -3211,7 +3303,6 @@ impl App {
             about_cache: Default::default(),
             show_shortcuts: false,
             show_license: false,
-            eula_accepted,
             help_open: false,
             help_topic: 0,
             help_query: String::new(),
@@ -3237,8 +3328,7 @@ impl App {
             show_uid_lookup: false,
             uid_input: String::new(),
             uid_lookup_result: None,
-            watch_rx: None,
-            watch_mode: None,
+            watcher: None,
             watch_on: Arc::new(AtomicBool::new(true)),
             #[cfg(feature = "ai")]
             ocr_rx: None,
@@ -3412,6 +3502,7 @@ impl App {
             adopt_queue: std::collections::VecDeque::new(),
             frame_dirs: Vec::new(),
             frame_dirs_seen: std::collections::HashSet::new(),
+            startup_dirs: Vec::new(),
             editor_tab: EditorTab::default(),
             editor_props: true,
             editor_film: true,
@@ -3426,6 +3517,10 @@ impl App {
             editor_for: None,
             editor_zoom_cmd: 0,
         }
+    }
+
+    pub fn set_shutdown(&mut self, shutdown: Arc<Shutdown>) {
+        self.shutdown = shutdown;
     }
 
     pub fn start_initial_tasks(&mut self, ctx: egui::Context) {
@@ -3468,17 +3563,14 @@ impl App {
                 enabled,
             )));
         }
-        // 首启补图顺序:先把常用目录(我的文档/我的图片/桌面)铺出来,
+        // 首启补图顺序:先把桌面、我的文档、我的图片铺出来,
         // 排空后才按「最新照片优先」兜底其余全库 —— 即使向导答的是
         // 「全盘」,眼前的常用目录也是第一批出图,洪峰在后台慢慢补。
         // 用户切进别的目录时会整体替换这份清单(见 publish_visible)。
         if let Some(w) = &self.thumb_bg {
-            w.publish_visible(
-                crate::db::default_roots()
-                    .into_iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
-            );
+            let dirs = startup_thumbnail_dirs();
+            self.startup_dirs = dirs.clone();
+            w.publish_visible(dirs);
         }
         // 预览后台 worker(解码 + 落盘 previews/ 缓存,不阻塞 UI)
         self.preview_bg = Some(crate::thumbs::spawn_preview_worker(self.store.clone()));
@@ -3486,8 +3578,7 @@ impl App {
         self.start_xmp_import(false);
         // 监听文件夹(事件驱动 ReadDirectoryChangesW,不可用时自动降级轮询)
         let w = crate::watch::spawn(self.store.clone(), self.watch_on.clone(), ctx.clone());
-        self.watch_rx = Some(w.events);
-        self.watch_mode = Some(w.mode);
+        self.watcher = Some(w);
         // 设备热插拔监听(WM_DEVICECHANGE 链路)。
         // 新接入的相机/手机/可移动盘 → 自动扫描该卷。
         self.device_watch = Some(crate::device::spawn_device_watcher(ctx.clone()));
@@ -4790,12 +4881,12 @@ impl App {
     ///
     /// worker 那边是**整表替换**,所以导航时只发这一个目录;网格攒出一整帧的清单
     /// 后在帧首发一批(`update` 里),逐目录发会把前面刚上屏的目录挤出优先。
-    fn publish_visible(&self, dir: &str) {
-        if dir.is_empty() {
-            return;
-        }
-        if let Some(w) = &self.thumb_bg {
-            w.publish_visible(vec![dir.to_string()]);
+    fn publish_visible(&mut self, dir: &str) {
+        let dirs = navigation_visible_dirs(&mut self.startup_dirs, dir);
+        if !dirs.is_empty() {
+            if let Some(w) = &self.thumb_bg {
+                w.publish_visible(dirs);
+            }
         }
     }
 
@@ -14498,6 +14589,69 @@ fn orient_rect(
 mod tests {
     use super::*;
 
+    #[test]
+    fn shutdown_forced_exit_uses_shared_deadline() {
+        let shutdown = Shutdown::with_timeout(std::time::Duration::from_millis(80));
+        let first_budget = shutdown.begin();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (tx, rx) = mpsc::channel();
+        shutdown.arm_forced_exit_with(7, move |code| {
+            let _ = tx.send(code);
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(),
+            7
+        );
+        assert!(shutdown.begin() <= first_budget);
+    }
+
+    #[test]
+    fn shutdown_flush_store_runs_once_and_closes_queue() {
+        let shutdown = Shutdown::with_timeout(std::time::Duration::from_secs(1));
+        let store = Store::open_mem().unwrap();
+        shutdown.flush_store(&store);
+        shutdown.flush_store(&store);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        store.write_async(move |_| {
+            flag.store(true, Ordering::Relaxed);
+        });
+        assert!(!ran.load(Ordering::Relaxed));
+        assert!(!store.flush_with_timeout(std::time::Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn shutdown_flush_store_is_bounded_when_writer_is_blocked() {
+        let shutdown = Shutdown::with_timeout(std::time::Duration::from_millis(50));
+        let store = Store::open_mem().unwrap();
+        let conn = store.test_conn();
+        let started = std::time::Instant::now();
+        shutdown.flush_store(&store);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert!(!store.flush_with_timeout(std::time::Duration::from_millis(10)));
+        drop(conn);
+    }
+
+    #[cfg(feature = "ai")]
+    #[test]
+    fn shutdown_signals_face_scan_and_releases_workers() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Arc::new(Store::open_mem().unwrap()));
+        app.start_initial_tasks(ctx);
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.face_cancel = Some(cancel.clone());
+
+        app.stop_background_tasks();
+
+        assert!(cancel.load(Ordering::Relaxed), "退出必须取消人脸扫描");
+        assert!(app.ai_sched.is_none(), "AI 调度器必须停止并释放");
+        assert!(app.thumb_bg.is_none(), "缩略图 worker 必须停止并释放");
+        assert!(app.preview_bg.is_none(), "预览 worker 必须停止并释放");
+        assert!(app.watcher.is_none(), "文件夹监听必须停止并释放");
+        assert!(app.device_watch.is_none(), "设备监听必须停止并释放");
+    }
+
     #[cfg(not(feature = "ai"))]
     #[test]
     fn ai_views_map_to_disabled_copy() {
@@ -14518,6 +14672,53 @@ mod tests {
             ))
         );
         assert_eq!(ai_disabled_copy(ViewKind::Timeline), None);
+    }
+
+    #[test]
+    fn frame_priority_keeps_startup_roots_until_explicit_navigation() {
+        let mut startup = vec!["/documents".to_string(), "/desktop".to_string()];
+        let frame = vec!["/recent/2020".to_string(), "/documents".to_string()];
+        assert_eq!(
+            frame_visible_dirs(&startup, &frame),
+            vec![
+                "/documents".to_string(),
+                "/desktop".to_string(),
+                "/recent/2020".to_string(),
+            ],
+            "最近视图不能顶掉启动优先目录"
+        );
+        assert_eq!(
+            navigation_visible_dirs(&mut startup, "/chosen"),
+            vec!["/chosen".to_string()],
+            "显式进入目录后改由用户选择优先"
+        );
+        assert!(startup.is_empty());
+        assert_eq!(
+            frame_visible_dirs(&startup, &frame),
+            vec!["/recent/2020".to_string(), "/documents".to_string()],
+            "导航后不再混入启动目录"
+        );
+    }
+
+    #[test]
+    fn startup_thumbnail_priority_puts_desktop_documents_before_pictures() {
+        let places = crate::win::shell_shortcuts();
+        let path_for = |label: &str| {
+            places
+                .iter()
+                .find(|(name, _)| *name == label)
+                .and_then(|(_, path)| path.clone())
+                .map(|path| path.to_string_lossy().into_owned())
+        };
+        let expected: Vec<String> = [t("桌面"), t("我的文档"), t("我的图片")]
+            .into_iter()
+            .filter_map(path_for)
+            .collect();
+        assert_eq!(
+            startup_thumbnail_dirs(),
+            expected,
+            "桌面、文档应排在图片前面"
+        );
     }
 
     #[test]
@@ -14615,12 +14816,23 @@ mod tests {
     }
 
     #[test]
-    fn eula_flag_parse_tolerates_missing_setting() {
-        assert!(!eula_accepted_of(None));
-        assert!(eula_accepted_of(Some("1".into())));
-        assert!(!eula_accepted_of(Some("0".into())));
-        assert!(!eula_accepted_of(Some("".into())));
-        assert!(!eula_accepted_of(Some("true".into())));
+    fn startup_does_not_force_license_window() {
+        use crate::i18n::{Lang, LangGuard};
+
+        let _lang = LangGuard::to(Lang::Zh);
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(&cc, Arc::new(Store::open_mem().unwrap()));
+        assert!(!app.show_license);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.update_license_window(ctx));
+        assert!(!app.show_license, "启动不应强制打开许可协议");
     }
 
     /// 导入页清单三件事:
@@ -15174,78 +15386,87 @@ impl App {
         self.help_open = open;
     }
 
-    fn license_window(&mut self, ctx: &egui::Context, gated: bool) {
+    fn update_license_window(&mut self, ctx: &egui::Context) {
         if !self.show_license {
             return;
         }
-        if gated {
-            egui::Modal::new(egui::Id::new("eula_accept_gate")).show(ctx, |_| {});
-        }
-        let title = t("许可协议");
         let mut open = self.show_license;
-        let mut window = egui::Window::new(title)
+        egui::Window::new(t("许可协议"))
             .order(egui::Order::Foreground)
             .collapsible(false)
             .default_width(720.0)
-            .default_height(600.0);
-        if gated {
-            window = window.resizable(false);
-        } else {
-            window = window.open(&mut open);
-        }
-        window.show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("license_text")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.monospace(LICENSE_TEXT);
-                });
-            if gated {
-                ui.separator();
-                ui.label(t("请先阅读并同意许可协议"));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(crate::theme::primary_button(&t("同意并继续")))
-                        .clicked()
-                    {
-                        if let Err(e) = self.store.set_setting("eula_accepted", "1") {
-                            self.status =
-                                t_with("保存失败: {e}", &[("e", e.to_string())]).into();
-                        } else {
-                            self.eula_accepted = true;
-                            self.show_license = false;
-                        }
-                    }
-                    if ui.button(t("退出")).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
+            .default_height(600.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("license_text")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.monospace(LICENSE_TEXT);
+                    });
+            });
+        self.show_license = open;
+    }
+}
+
+impl App {
+    /// 停止可取消的后台任务并释放请求通道,不等待正在执行的批处理。
+    fn stop_background_tasks(&mut self) {
+        self.updater.stop();
+        #[cfg(feature = "ai")]
+        {
+            if let Some(scheduler) = self.ai_sched.take() {
+                scheduler.stop();
             }
-        });
-        if !gated {
-            self.show_license = open;
+            self.models.stop();
+            if let Some(mut downloader) = self.ai_dl.take() {
+                downloader.cancel();
+            }
+            if let Some(cancel) = self.face_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            let _ = self.face_rx.take();
+            let _ = self.face_sim_rx.take();
+            let _ = self.recluster_rx.take();
+            let _ = self.clip_index_rx.take();
+            let _ = self.clip_search_rx.take();
         }
+        if let Some(ctrl) = self.scan_ctrl.take() {
+            ctrl.cancel();
+        }
+        let _ = self.scan_rx.take();
+        self.watch_on.store(false, Ordering::Relaxed);
+        if let Some(watcher) = self.watcher.take() {
+            watcher.stop();
+        }
+        let _ = self.search_tx.take();
+        let _ = self.search_rx.take();
+        let _ = self.link_tx.take();
+        let _ = self.link_rx.take();
+        let _ = self.thumb_tx.take();
+        let _ = self.thumb_rx.take();
+        if let Some(w) = self.thumb_bg.take() {
+            w.stop();
+        }
+        if let Some(w) = self.preview_bg.take() {
+            w.stop();
+        }
+        if let Some(w) = self.device_watch.take() {
+            w.stop();
+        }
+        let _ = self.wifi.take();
+        let _ = self.maint_rx.take();
+        let _ = self.bake_rx.take();
+        let _ = self.export_rx.take();
     }
 }
 
 impl eframe::App for App {
-    /// 退出时停掉后台缩略图 worker(不留游离线程)。
+    /// 退出时停掉后台任务并在总预算内刷写数据库。
     fn on_exit(&mut self) {
-        // 自动更新后台线程:让它自己收尾,别留一条游离线程被进程硬砍。
-        self.updater.stop();
-        // 异步写队列先排干,免得刚改的设置/变更日志随进程被砍掉。
-        self.store.flush();
-        if let Some(w) = self.thumb_bg.take() {
-            w.stop();
-        }
-        // 预览 worker 也要停(否则后台线程会随进程一起被砍,留下半张图)。
-        if let Some(w) = self.preview_bg.take() {
-            w.stop();
-        }
-        // 设备监听线程(隐藏窗口 + 消息循环)也要停。
-        if let Some(w) = self.device_watch.take() {
-            w.stop();
-        }
+        self.shutdown.arm_forced_exit();
+        self.stop_background_tasks();
+        self.shutdown.flush_store(&self.store);
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -15295,7 +15516,7 @@ impl eframe::App for App {
         // 的完整清单」:网格分多个 section 画,帧尾没有自然的收口点。
         if !self.frame_dirs.is_empty() {
             if let Some(w) = &self.thumb_bg {
-                w.publish_visible(self.frame_dirs.clone());
+                w.publish_visible(frame_visible_dirs(&self.startup_dirs, &self.frame_dirs));
             }
         }
         self.frame_dirs.clear();
@@ -15590,7 +15811,7 @@ impl eframe::App for App {
         }
         // 监听文件夹:合并本帧积压消息,只重建一次(重绘由监听线程触发)。
         let mut watch_msg = None;
-        if let Some(rx) = &self.watch_rx {
+        if let Some(rx) = self.watcher.as_ref().map(|w| &w.events) {
             while let Ok(msg) = rx.try_recv() {
                 watch_msg = Some(msg);
             }
@@ -18546,7 +18767,7 @@ impl eframe::App for App {
                             }
                         }
                     });
-                    if let Some(m) = &self.watch_mode {
+                    if let Some(m) = self.watcher.as_ref().map(|w| &w.mode) {
                         let mode = if m.load(Ordering::SeqCst) == 1 {
                             crate::watch::Mode::Poll
                         } else {
@@ -18832,11 +19053,7 @@ impl eframe::App for App {
             }
         }
 
-        let eula_gate = !self.eula_accepted;
-        if eula_gate {
-            self.show_license = true;
-        }
-        self.license_window(ctx, eula_gate);
+        self.update_license_window(ctx);
 
         // 编辑 > 从图库中移除(二次确认;只删索引,不删文件)
         if self.confirm_remove {

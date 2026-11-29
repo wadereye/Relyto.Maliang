@@ -17,8 +17,10 @@ use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// 异步写任务:闭包拿到唯一写连接。
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
@@ -54,6 +56,8 @@ pub struct Store {
     settings: Mutex<HashMap<String, Option<String>>>,
     /// 异步写队列入口;`None` = 写线程还没起。
     write_tx: Mutex<Option<mpsc::Sender<WriteJob>>>,
+    /// 关闭后不再接收异步写,退出前的屏障之后也不会再插入新任务。
+    writes_closed: AtomicBool,
     /// 写线程句柄(Drop 时排干队列再退出,不丢尾部写)。
     write_done: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// 本次启动硬排除清理摘掉的行数(0 = 没动);缩略图 GC 的触发信号之一。
@@ -1836,6 +1840,7 @@ impl Store {
             file: None,
             settings: Mutex::new(HashMap::new()),
             write_tx: Mutex::new(None),
+            writes_closed: AtomicBool::new(false),
             write_done: Mutex::new(None),
             hard_purged: std::sync::atomic::AtomicUsize::new(0),
             filters_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1909,8 +1914,18 @@ impl Store {
     /// 异步写网关:任务进后台写线程的队列,立即返回(UI 写不落等待)。
     /// 写线程按到达顺序执行,并把积压任务共用一次加锁排干(合并提交窗口)。
     pub fn write_async(&self, f: impl FnOnce(&mut Connection) + Send + 'static) {
-        let tx = {
+        let _ = self.try_write_async(f);
+    }
+
+    fn try_write_async(&self, f: impl FnOnce(&mut Connection) + Send + 'static) -> bool {
+        if self.writes_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let send_result = {
             let mut slot = self.write_tx.lock().unwrap();
+            if self.writes_closed.load(Ordering::Acquire) {
+                return false;
+            }
             if slot.is_none() {
                 let (tx, rx) = mpsc::channel::<WriteJob>();
                 let writer = self.writer.clone();
@@ -1927,16 +1942,21 @@ impl Store {
                         }
                     });
                 *self.write_done.lock().unwrap() = h.ok();
-                slot.insert(tx).clone()
-            } else {
-                slot.as_ref().expect("写队列入口必在").clone()
+                *slot = Some(tx);
             }
+            slot.as_ref()
+                .expect("写队列入口必在")
+                .send(Box::new(f))
         };
-        if let Err(e) = tx.send(Box::new(f)) {
+        if let Err(e) = send_result {
+            if self.writes_closed.load(Ordering::Acquire) {
+                return false;
+            }
             // 写线程没起来(资源不足):当场同步写,不把任务静默丢掉。
             let mut conn = lock_writer(&self.writer);
             (e.0)(&mut conn);
         }
+        true
     }
 
     /// 打开一条只读连接(池补充用);失败返回 None(调用方回退写连接)。
@@ -1946,17 +1966,80 @@ impl Store {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        let _ = conn.busy_timeout(Duration::from_millis(5000));
         Some(conn)
     }
 
     /// 等异步写队列排干(同步点)。备份/压缩前必须调,否则快照可能缺尾部写。
     pub fn flush(&self) {
         let (tx, rx) = mpsc::channel::<()>();
-        self.write_async(move |_| {
+        if !self.try_write_async(move |_| {
             let _ = tx.send(());
-        });
+        }) {
+            return;
+        }
         let _ = rx.recv();
+    }
+
+    /// 在限定时间内等异步写队列排干。
+    pub fn flush_with_timeout(&self, timeout: Duration) -> bool {
+        if self.writes_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let tx = match self.write_tx.try_lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(tx) => tx.clone(),
+                None => return true,
+            },
+            Err(_) => return false,
+        };
+        if self.writes_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        if tx
+            .send(Box::new(move |_| {
+                let _ = done_tx.send(());
+            }))
+            .is_err()
+        {
+            return false;
+        }
+        done_rx.recv_timeout(timeout).is_ok()
+    }
+
+    /// 停止接收异步写,并在预算内用最终屏障排干已接收写。
+    pub fn close_write_queue(&self, timeout: Duration) -> bool {
+        self.writes_closed.store(true, Ordering::Release);
+        let deadline = Instant::now().checked_add(timeout);
+        let tx = loop {
+            match self.write_tx.try_lock() {
+                Ok(mut slot) => break slot.take(),
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner().take(),
+                Err(std::sync::TryLockError::WouldBlock)
+                    if deadline.is_some_and(|deadline| Instant::now() < deadline) =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(_) => return false,
+            }
+        };
+        let Some(tx) = tx else {
+            return true;
+        };
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        if tx
+            .send(Box::new(move |_| {
+                let _ = done_tx.send(());
+            }))
+            .is_err()
+        {
+            return true;
+        }
+        let remaining = deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        done_rx.recv_timeout(remaining).is_ok()
     }
 
     /// 测试夹具专用:借写连接直接造数据/验证(生产代码一律走网关)。
@@ -3795,13 +3878,11 @@ impl Store {
             .filter(|d| !d.trim().is_empty())
             .take(64)
             .collect();
+        let mut priority_order = String::new();
         if !dirs.is_empty() {
-            let mut ors = Vec::with_capacity(dirs.len());
-            for d in dirs {
-                params.push(Box::new(like_escape(&norm_dir(d))));
-                ors.push(format!("p.parent LIKE ?{} ESCAPE '\\'", params.len()));
-            }
-            sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+            let (filter, rank) = priority_dir_sql("p.parent", &dirs, &mut params);
+            sql.push_str(&filter);
+            priority_order = format!("{rank}, ");
         }
         if !skip.is_empty() {
             params.push(Box::new(skip_json(skip)));
@@ -3810,7 +3891,9 @@ impl Store {
                 params.len()
             ));
         }
-        sql.push_str(" ORDER BY p.id");
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&priority_order);
+        sql.push_str("p.id");
         params.push(Box::new(limit as i64));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
         self.read(move |conn| {
@@ -3878,7 +3961,7 @@ impl Store {
     ///
     /// 条件不再要求 `thumb_ok=0`:文件改过之后旧缩略图仍留在磁盘上供界面
     /// 显示,行照样回到队列里刷新一次,`mark_derived` 会整条覆盖回写。
-    /// `dirs` 非空时只取这些目录**直属**的行(可见优先那一趟);`skip` 里的
+    /// `dirs` 非空时只取这些目录及其子树的行(可见优先那一趟);`skip` 里的
     /// id 不再返回(兜底那一趟要避开已经拿到的)。SQL 与参数表一起动态拼,
     /// 但值一律走绑定,不做字符串内插。
     fn pending_rich(
@@ -3909,13 +3992,11 @@ impl Store {
             .filter(|d| !d.trim().is_empty())
             .take(64)
             .collect();
+        let mut priority_order = String::new();
         if !dirs.is_empty() {
-            let mut ors = Vec::with_capacity(dirs.len());
-            for d in dirs {
-                params.push(Box::new(like_escape(&norm_dir(d))));
-                ors.push(format!("parent LIKE ?{} ESCAPE '\\'", params.len()));
-            }
-            sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+            let (filter, rank) = priority_dir_sql("parent", &dirs, &mut params);
+            sql.push_str(&filter);
+            priority_order = format!("{rank}, ");
         }
         for id in skip {
             params.push(Box::new(*id));
@@ -3923,8 +4004,10 @@ impl Store {
         }
         // 最近变更优先:同一批里先做用户刚动过的照片。mtime 在历史库里有
         // 秒 / 毫秒 / 100ns 三种写法,沿用时间线的归一表达式再排。
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&priority_order);
         sql.push_str(
-            " ORDER BY CASE WHEN mtime >= 100000000000000 THEN mtime / 1000000
+            "CASE WHEN mtime >= 100000000000000 THEN mtime / 1000000
                             WHEN mtime >= 100000000000 THEN mtime / 1000
                             ELSE mtime END DESC, id",
         );
@@ -4754,6 +4837,7 @@ fn dir_intent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DirIntent> {
 impl Drop for Store {
     fn drop(&mut self) {
         // 关队列 → 写线程把剩余任务跑完退出 → join 等它,不丢尾部写。
+        self.writes_closed.store(true, Ordering::Release);
         self.write_tx.lock().unwrap().take();
         if let Some(h) = self.write_done.lock().unwrap().take() {
             let _ = h.join();
@@ -4810,6 +4894,32 @@ pub(crate) fn dir_like(dir: &str) -> (String, String) {
     (like_escape(&d), format!("{}{}%", like_escape(base), sep))
 }
 
+/// 生成目录子树过滤条件与按清单顺序排序的 SQL 片段。
+fn priority_dir_sql(
+    parent: &str,
+    dirs: &[&String],
+    params: &mut Vec<Box<dyn rusqlite::ToSql>>,
+) -> (String, String) {
+    let mut ors = Vec::with_capacity(dirs.len());
+    let mut ranks = Vec::with_capacity(dirs.len());
+    for (index, dir) in dirs.iter().enumerate() {
+        let (eq, sub) = dir_like(dir);
+        let eq_param = params.len() + 1;
+        params.push(Box::new(eq));
+        let sub_param = params.len() + 1;
+        params.push(Box::new(sub));
+        let condition = format!(
+            "({parent} LIKE ?{eq_param} ESCAPE '\\' OR {parent} LIKE ?{sub_param} ESCAPE '\\')"
+        );
+        ors.push(condition.clone());
+        ranks.push(format!("WHEN {condition} THEN {}", index + 1));
+    }
+    (
+        format!(" AND ({})", ors.join(" OR ")),
+        format!("CASE {} ELSE 65 END", ranks.join(" ")),
+    )
+}
+
 /// 扫描根目录候选(按盘符枚举)。
 ///
 /// 默认扫描范围:用户壳目录(我的文档 / 图片 / 桌面)。
@@ -4850,6 +4960,100 @@ pub fn common_dirs(store: &Store) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_with_timeout_reports_blocked_writer() {
+        let store = Store::open_mem().unwrap();
+        let conn = store.test_conn();
+        let started = std::time::Instant::now();
+        assert!(!store.flush_with_timeout(std::time::Duration::from_millis(50)));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        drop(conn);
+        assert!(store.flush_with_timeout(std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn flush_with_timeout_does_not_wait_for_queue_lock() {
+        let store = Arc::new(Store::open_mem().unwrap());
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let _slot = worker_store.write_tx.lock().unwrap();
+            let _ = locked_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        assert!(!store.flush_with_timeout(std::time::Duration::from_millis(50)));
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+        worker.join().unwrap();
+        assert!(store.flush_with_timeout(std::time::Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn close_write_queue_rejects_late_async_writes() {
+        let store = Store::open_mem().unwrap();
+        assert!(store.close_write_queue(std::time::Duration::from_millis(50)));
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = ran.clone();
+        store.write_async(move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(store.writes_closed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(store.write_tx.lock().unwrap().is_none());
+        assert!(!ran.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn close_write_queue_flushes_accepted_writes() {
+        let store = Arc::new(Store::open_mem().unwrap());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        store.write_async(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+        started_rx.recv().unwrap();
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        store.write_async(move |_| {
+            flag.store(true, Ordering::Relaxed);
+        });
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let close_store = store.clone();
+        let closer = std::thread::spawn(move || {
+            let closed = close_store.close_write_queue(Duration::from_secs(1));
+            let _ = done_tx.send(closed);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "关闭必须等待已接收的异步写"
+        );
+        release_tx.send(()).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(ran.load(Ordering::Relaxed));
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn close_write_queue_does_not_wait_past_its_budget() {
+        let store = Arc::new(Store::open_mem().unwrap());
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let _slot = worker_store.write_tx.lock().unwrap();
+            let _ = locked_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+        locked_rx.recv().unwrap();
+        let started = std::time::Instant::now();
+        assert!(!store.close_write_queue(std::time::Duration::from_millis(50)));
+        assert!(started.elapsed() < std::time::Duration::from_millis(250));
+        worker.join().unwrap();
+        assert!(store.close_write_queue(std::time::Duration::from_millis(50)));
+    }
 
     #[test]
     fn settings_template_ships_official_defaults() {
@@ -6550,6 +6754,66 @@ mod tests {
             vec![2, 3, 1],
             "可见的拿完了,不足一批用全库补齐且不重复"
         );
+    }
+
+    #[test]
+    fn missing_tier_prioritizes_startup_subtrees_in_order() {
+        let store = Store::open_mem().unwrap();
+        {
+            let c = store.test_conn();
+            for (id, parent, mtime) in [
+                (1, "/elsewhere", 300),
+                (2, "/desktop/2020", 200),
+                (3, "/documents/2020", 100),
+            ] {
+                c.execute(
+                    "INSERT INTO photos(id,path,parent,mtime,size,rich_state)
+                     VALUES(?1,?2 || '/photo.jpg',?2,?3,0,1)",
+                    rusqlite::params![id, parent, mtime],
+                )
+                .unwrap();
+            }
+        }
+        let vis = vec!["/documents".to_string(), "/desktop".to_string()];
+        let ids: Vec<i64> = store
+            .missing_tier(1, &vis, &[], 2)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![3, 2], "启动目录整棵子树按清单顺序先补");
+        let ids: Vec<i64> = store
+            .missing_tier(1, &vis, &[], 3)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![3, 2, 1], "启动目录完成后才用更新照片兜底");
+    }
+
+    #[test]
+    fn missing_tier_big_prioritizes_startup_subtrees_in_order() {
+        let store = Store::open_mem().unwrap();
+        {
+            let c = store.test_conn();
+            for (id, parent) in [
+                (1, "/elsewhere"),
+                (2, "/desktop/2020"),
+                (3, "/documents/2020"),
+            ] {
+                c.execute(
+                    "INSERT INTO photos(id,path,parent,mtime,size)
+                     VALUES(?1,?2 || '/photo.jpg',?2,0,0)",
+                    rusqlite::params![id, parent],
+                )
+                .unwrap();
+            }
+        }
+        let vis = vec!["/documents".to_string(), "/desktop".to_string()];
+        let ids: Vec<i64> = store
+            .missing_tier(2, &vis, &[], 3)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, vec![3, 2, 1], "大档也递归并保持启动目录顺序");
     }
 
     #[test]

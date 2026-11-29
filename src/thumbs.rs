@@ -729,7 +729,7 @@ const BATCH_GAP_MS: u64 = 25;
 
 /// 常驻后台缩略图 worker 的对外句柄。
 ///
-/// 持有 `JoinHandle`(退出时 join)与"完成信号"接收端。
+/// 持有停止信号与"完成信号"接收端。
 pub struct ThumbWorker {
     handle: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -887,14 +887,12 @@ impl ThumbWorker {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.handle.take();
     }
 }
 
 impl Drop for ThumbWorker {
-    /// App 被丢弃时(退出)停掉 worker,不留游离后台线程。
+    /// App 被丢弃时(退出)通知 worker 停止。
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -1023,9 +1021,7 @@ impl PreviewWorker {
 
     fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.handle.take();
     }
 }
 
@@ -1313,6 +1309,50 @@ mod tests {
 
         worker.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumb_stop_does_not_wait_for_slow_worker() {
+        let (_, done) = mpsc::channel();
+        let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = ThumbWorker {
+            handle: Some(handle),
+            stop: stop.clone(),
+            done,
+            tier: Arc::new(AtomicU8::new(Tier::Normal as u8)),
+            visible: visible_dirs(),
+            active: Arc::new(AtomicBool::new(false)),
+            ctx: egui::Context::default(),
+        };
+        let started = std::time::Instant::now();
+        worker.stop();
+        assert!(stop.load(Ordering::Relaxed), "关闭必须通知缩略图线程");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "关闭不能等待当前缩略图批次"
+        );
+    }
+
+    #[test]
+    fn preview_stop_does_not_wait_for_slow_worker() {
+        let (req, _) = mpsc::channel();
+        let (_, done) = mpsc::channel();
+        let handle = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = PreviewWorker {
+            req,
+            done,
+            stop: stop.clone(),
+            handle: Some(handle),
+        };
+        let started = std::time::Instant::now();
+        worker.stop();
+        assert!(stop.load(Ordering::Relaxed), "关闭必须通知预览线程");
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "关闭不能等待当前预览解码"
+        );
     }
 
     /// 未纳入作用域(`rich_state=0`)的行不进队列 —— worker 不该去打开它。
