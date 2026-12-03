@@ -118,6 +118,22 @@ All user-visible changes are documented here, newest first.
   documents the training-data caveat; the face-scheme option now reads
   "recommended" instead of "commercially usable".
 
+**Slideshow movies and a refreshed palette**
+
+- Library maintenance gained "Make movie (slideshow)…": turns the photos in the
+  current view into an AVI (MJPEG) video with adjustable per-photo duration and
+  fade length. Encoding runs in the background with live frame progress.
+- Three previously unfinished shader effects are now available with adjustable
+  parameters: threshold, smudge and hypnotic. Only the vibrance effect remains
+  to be implemented.
+- The UI palette was redesigned: the default light theme now uses a white-grey
+  surface with system blue, and the dark theme a deep-grey surface with bright
+  blue. The toolbar sun/moon button cycles between the two, and existing theme
+  settings keep working.
+- Whole-machine instant search permission prompts now use plain language
+  instead of background-service and system jargon; all new strings have English
+  translations.
+
 ## 0.3.0 (2026-11-07)
 
 A major update since v0.2: **disk-wide quick find now runs as a resident

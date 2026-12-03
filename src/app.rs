@@ -468,7 +468,6 @@ impl Shutdown {
         Self::with_timeout(GUI_SHUTDOWN_BUDGET)
     }
 
-    #[cfg(test)]
     fn with_timeout(timeout: Duration) -> Self {
         Self {
             timeout,
@@ -662,6 +661,13 @@ pub struct App {
     watched: Vec<(String, usize)>,
     confirm_folder_remove: Option<String>,
     maint_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// 照片拼片进度通道。
+    movie_rx: Option<mpsc::Receiver<crate::movie::Progress>>,
+    /// 拼片进度(已完成帧、总帧数);None = 未在合成。
+    movie_progress: Option<(usize, usize)>,
+    /// 拼片参数:每图停留秒数与渐变帧数。
+    movie_secs: f32,
+    movie_fade: u32,
     /// 照片备份集窗口开关。
     backup_win: bool,
     /// 备份集列表(id / 名称 / 目标 / 建立 / 上次运行 / 条目数)。
@@ -3317,6 +3323,10 @@ impl App {
             watched: Vec::new(),
             confirm_folder_remove: None,
             maint_rx: None,
+            movie_rx: None,
+            movie_progress: None,
+            movie_secs: 2.0,
+            movie_fade: 6,
             backup_win: false,
             backup_sets: Vec::new(),
             backup_confirm: None,
@@ -3713,19 +3723,17 @@ impl App {
     #[cfg(windows)]
     fn svc_grant_body(&mut self, ui: &mut egui::Ui, decided: &mut Option<SvcWant>) {
         ui.label(t(
-            "「快速查找」要列出全盘所有文件名,数据来自 NTFS 卷的 USN/MFT 日志。",
+            "「快速查找」能按文件名搜到整台电脑里的文件,输几个字就能找到。",
         ));
         ui.label(t(
-            "读卷日志属于管理员级操作,所以要装一个后台服务来干这件事 —— 这需要你点一次 UAC。",
+            "为了让这份名单一直是最新的,需要装一个在后台运行的小程序;安装时 Windows 会弹一个确认框,点「是」就行。",
         ));
         ui.indent("svc_grant_what", |ui| {
-            ui.label(t("· 服务名 RelytoMaliangIndex,开机自动启动,只在本机跑;"));
-            ui.label(t("· 只读文件名、大小与时间戳,不读文件内容、不改任何文件;"));
-            ui.label(t(
-                "· 产物只有一个本地索引文件 nameindex.bin(存在数据目录里);",
-            ));
-            ui.label(t("· 界面本身不提权:它通过本地命名管道向服务问结果;"));
-            ui.label(t("· 不联网、不上传,随时可以在 选项 > 全盘快查 卸载。"));
+            ui.label(t("· 它只在你的电脑上运行,开机后自动启动;"));
+            ui.label(t("· 只看文件名、大小和修改时间,不打开文件内容、不改动任何文件;"));
+            ui.label(t("· 只生成一份本地索引,存在马良的数据目录里;"));
+            ui.label(t("· 马良不联网、不上传,界面也不碰系统设置;"));
+            ui.label(t("· 随时可以在 选项 > 全盘快查 关掉。"));
         });
         ui.add_space(14.0);
         // 两档:按钮定宽对齐,说明文字跟在右侧,行距拉开。
@@ -3733,7 +3741,7 @@ impl App {
             if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new(t("安装并启动服务(推荐)"))
+                        egui::RichText::new(t("启用全盘快查(推荐)"))
                             .color(egui::Color32::WHITE)
                             .strong(),
                     )
@@ -3746,7 +3754,7 @@ impl App {
                 *decided = Some(SvcWant::Yes);
             }
             ui.small(t(
-                "只有这次弹 UAC。装好后开机自启、持续保鲜索引,以后不再问。",
+                "只有安装时会弹一次确认框,点「是」就好。装好后开机自动生效,以后不再打扰你。",
             ));
         });
         ui.add_space(8.0);
@@ -3764,11 +3772,11 @@ impl App {
             {
                 *decided = Some(SvcWant::No);
             }
-            ui.small(t("跳过:若已装过服务会一并移除(需一次 UAC);查找只覆盖图库里的照片,发现与保鲜退回逐目录扫描,以后可在 选项 > 全盘快查 改。"));
+            ui.small(t("跳过:如果之前装过会一并关掉(系统可能再问一次);查找就只搜图库里的照片,以后可在 选项 > 全盘快查 打开。"));
         });
         ui.add_space(14.0);
         ui.checkbox(&mut self.svc_never_ask, t("不再提示"));
-        ui.small(t("嫌每次启动都问就勾上:选「不用全盘快查」或直接关窗,以后启动不再询问,老老实实走传统扫描;菜单和页面入口仍可随时启用。"));
+        ui.small(t("每次启动都问嫌麻烦就勾上:选「不用全盘快查」或直接关窗,以后不再询问;入口还在,随时能打开。"));
     }
 
     /// 首启范围窗正文(向导第 2 页):两档单选,**无取消** —— 必须答一次;
@@ -5133,23 +5141,18 @@ impl App {
             }
             // —— 右端成组控件:从右往左依次是 活动灯 → 搜索框 → 滑块 → 过滤开关 ——
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 二选一的配色开关:浅色显月亮(点了变暗),暗色显太阳(点了变亮)。
+                // 两档配色循环:浅色显月亮(点了变暗),暗色显太阳(点了变亮)。
                 let dark = !crate::theme::p().is_light;
-                let tip = if dark {
-                    t("切回灰色配色")
-                } else {
-                    t("切到蓝黑配色")
+                let next = crate::theme::kind().next();
+                let tip = match next {
+                    crate::theme::Kind::Gray => t("切回浅色配色"),
+                    crate::theme::Kind::Blue => t("切到深色配色"),
                 };
                 if ui
                     .add(tool_button(if dark { "sun" } else { "moon" }, false))
                     .on_hover_text(tip)
                     .clicked()
                 {
-                    let next = if dark {
-                        crate::theme::Kind::Gray
-                    } else {
-                        crate::theme::Kind::Blue
-                    };
                     crate::theme::switch(ctx, next);
                     let _ = self.store.set_setting("ui_theme", next.key());
                 }
@@ -7587,6 +7590,54 @@ impl App {
                 ))
             })();
             let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+    }
+
+    /// 把当前视图的照片拼成视频(后台线程合成 MJPEG AVI)。
+    fn start_movie(&mut self) {
+        if self.movie_rx.is_some() {
+            self.status = t("拼片进行中…").into();
+            return;
+        }
+        let paths: Vec<std::path::PathBuf> = self
+            .view_paths()
+            .into_iter()
+            .filter(|p| !crate::video::is_video(p))
+            .collect();
+        if paths.is_empty() {
+            self.status = t("当前视图没有可合成的照片").into();
+            return;
+        }
+        let Some(out) = rfd::FileDialog::new()
+            .set_title(t("保存拼片视频"))
+            .add_filter(t("AVI 视频"), &["avi"])
+            .set_file_name("maliang-movie.avi")
+            .save_file()
+        else {
+            return;
+        };
+        let opts = crate::movie::MovieOptions {
+            secs_per_photo: self.movie_secs.max(0.2),
+            fade_frames: self.movie_fade,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        self.movie_rx = Some(rx);
+        self.status = t_with("正在合成 {p1} 张照片…", &[("p1", paths.len().to_string())]);
+        std::thread::spawn(move || {
+            match crate::movie::make_movie(&paths, &out, &opts, |done, total| {
+                let _ = tx.send(crate::movie::Progress::Frames { done, total });
+            }) {
+                Ok(frames) => {
+                    let _ = tx.send(crate::movie::Progress::Done {
+                        path: out,
+                        frames,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(crate::movie::Progress::Failed(e.to_string()));
+                }
+            }
         });
     }
 
@@ -10198,7 +10249,7 @@ impl App {
                     self.svc_apply_want(SvcWant::No);
                 }
             });
-            ui.small(t("启用 = 装一个自动启动的索引服务:安装与卸载各过一次 UAC,之后开机自启、全程静默;选「不用」会断开连接并移除已装的服务。"));
+            ui.small(t("启用 = 装一个开机自动运行的小程序,安装和关闭时各弹一次系统确认框,之后全程在后台工作;选「不用」会断开并移除它。"));
             if self.store.get_setting("svc_never_ask").as_deref() == Some("1") {
                 ui.small(t(
                     "已勾「不再提示」:启动不再自动询问,点上面任一档即可恢复。",
@@ -10975,7 +11026,7 @@ impl App {
                             self.rebuild();
                         }
                         ui.separator();
-                        // 配色:默认灰色;暗色方案为浅蓝点缀。切换即存。
+                        // 配色:浅色(默认)与深色两套。切换即存。
                         crate::theme::panel_section(ui, t("配色"));
                         ui.horizontal(|ui| {
                             for k in [crate::theme::Kind::Gray, crate::theme::Kind::Blue] {
@@ -15767,6 +15818,43 @@ impl eframe::App for App {
         if self.export_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // 照片拼片进度与结果
+        if let Some(rx) = &self.movie_rx {
+            let mut events = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+            for event in events {
+                match event {
+                    crate::movie::Progress::Frames { done, total } => {
+                        self.movie_progress = Some((done, total));
+                    }
+                    crate::movie::Progress::Done { path, frames } => {
+                        self.movie_rx = None;
+                        self.movie_progress = None;
+                        self.status = t_with(
+                            "拼片完成 {p1} 帧: {p2}",
+                            &[
+                                ("p1", frames.to_string()),
+                                ("p2", path.display().to_string()),
+                            ],
+                        );
+                    }
+                    crate::movie::Progress::Failed(e) => {
+                        self.movie_rx = None;
+                        self.movie_progress = None;
+                        self.status = t_with("拼片失败: {e}", &[("e", e)]);
+                    }
+                }
+            }
+        }
+        if self.movie_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         // 邮件/光盘后台任务结果
         if let Some(rx) = &self.share_rx {
             if let Ok(res) = rx.try_recv() {
@@ -16697,12 +16785,28 @@ impl eframe::App for App {
                             ui.close();
                         }
                         ui.separator();
-                        ui.menu_button(t("图库维护"), |ui| {
-                            if ui
-                                .add_enabled(
-                                    self.maint_rx.is_none(),
-                                    egui::Button::new(t("备份索引到…")),
-                                )
+        ui.menu_button(t("图库维护"), |ui| {
+            if ui
+                .add_enabled(
+                    self.movie_rx.is_none(),
+                    egui::Button::new(t("制作影片(拼片)…")),
+                )
+                .clicked()
+            {
+                self.start_movie();
+                ui.close();
+            }
+            if ui.button(t("移动数据库…")).clicked() {
+                self.options_tab = 0;
+                self.show_options = true;
+                self.status = t("在选项 > 常规 > 数据目录里更改位置,下次启动时迁移文件").into();
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    self.maint_rx.is_none(),
+                    egui::Button::new(t("备份索引到…")),
+                )
                                 .clicked()
                             {
                                 self.start_backup();
@@ -16991,6 +17095,24 @@ impl eframe::App for App {
                         ui.separator();
                         ui.label(t_with("正在下载人脸模型 {file}… {pct}%", &[("file", file.to_string()), ("pct", pct.to_string())]))
                             .on_hover_text(t_with("第 {idx}/{count} 个:{p1} / {p2}", &[("idx", idx.to_string()), ("count", count.to_string()), ("p1", (mb(*done)).to_string()), ("p2", (mb(*total)).to_string())]));
+                        ui.add(egui::ProgressBar::new(frac).desired_width(140.0));
+                    }
+                    if let Some((done, total)) = &self.movie_progress {
+                        let frac = if *total > 0 {
+                            *done as f32 / *total as f32
+                        } else {
+                            0.0
+                        };
+                        let pct = (frac * 100.0).round() as i32;
+                        ui.separator();
+                        ui.label(t_with("正在拼片… {pct}%", &[("pct", pct.to_string())]))
+                            .on_hover_text(t_with(
+                                "{done}/{total} 帧",
+                                &[
+                                    ("done", done.to_string()),
+                                    ("total", total.to_string()),
+                                ],
+                            ));
                         ui.add(egui::ProgressBar::new(frac).desired_width(140.0));
                     }
                 });

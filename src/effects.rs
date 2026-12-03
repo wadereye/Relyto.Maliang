@@ -152,9 +152,12 @@ pub const PIXEL_EFFECTS: &[&str] = &[
     "crystallize",
     "waterfall",
     "hslfilter",
+    "adjustablethreshold",
+    "smudge",
+    "hypnotic",
 ];
 
-/// 着色器族效果中已落地的 6 项(实现见 [`crate::shaders`])。
+/// 着色器族效果中已落地的项(实现见 [`crate::shaders`])。
 #[cfg(test)]
 pub const SHADER_EFFECTS: &[&str] = &[
     "hexcells",
@@ -163,11 +166,14 @@ pub const SHADER_EFFECTS: &[&str] = &[
     "crystallize",
     "waterfall",
     "hslfilter",
+    "adjustablethreshold",
+    "smudge",
+    "hypnotic",
 ];
 
-/// 同一族里仍有含糊处的 4 项(系数 / 尾段语义未定),落地前不得进效果表。
+/// 同一族里仍有含糊处的项(系数 / 尾段语义未定),落地前不得进效果表。
 #[cfg(test)]
-pub const SHADER_PENDING: &[&str] = &["vibrance", "smudge", "hypnotic", "adjustablethreshold"];
+pub const SHADER_PENDING: &[&str] = &["vibrance"];
 
 /// `tilt`(Straighten)滑杆满量程对应的角度。
 const TILT_MAX_DEG: f32 = 15.0;
@@ -1272,6 +1278,21 @@ pub fn apply_effect(img: &mut image::RgbaImage, e: &Effect) {
             shader_axis(e, 0, 60.0),
             shader_axis(e, 1, 0.0),
             shader_axis(e, 2, 0.0),
+        ),
+        "adjustablethreshold" => crate::shaders::adjustable_threshold(
+            img,
+            shader_axis(e, 0, 0.2),
+            shader_axis(e, 1, 0.8),
+        ),
+        "smudge" => crate::shaders::smudge(img, shader_axis(e, 0, 2.0), shader_axis(e, 1, 10.0)),
+        "hypnotic" => crate::shaders::hypnotic(
+            img,
+            shader_axis(e, 0, 0.5),
+            shader_axis(e, 1, 0.5),
+            shader_axis(e, 2, 60.0),
+            shader_axis(e, 3, 60.0),
+            shader_axis(e, 4, 0.5),
+            shader_axis(e, 5, 0.5),
         ),
         _ => {
             // 成组配方(见 `crate::recipes`):一个名字对应一串固定顺序的操作,
@@ -2394,8 +2415,8 @@ mod tests {
         );
     }
 
-    /// 着色器族的台账必须自洽 —— 已落地的 6 项在效果表里,
-    /// 未闭环的 4 项在效果表外,两边合起来共 10 项。
+    /// 着色器族的台账必须自洽 —— 已落地的项在效果表里,
+    /// 未闭环的项在效果表外,两边合起来共 10 项。
     #[test]
     fn shaders_ledger_stays_consistent() {
         for name in crate::effects::SHADER_EFFECTS {
@@ -2469,6 +2490,8 @@ mod tests {
             ("crystallize", &[("p0", "0.5")]),
             ("waterfall", &[("p2", "271")]),
             ("hslfilter", &[("p0", "0"), ("p1", "0"), ("p2", "0")]),
+            ("smudge", &[("p0", "0")]),
+            ("hypnotic", &[("p4", "2")]),
         ];
         for (name, neutral) in cases {
             let default = run(name, &[]);
@@ -2484,5 +2507,34 @@ mod tests {
                 "{name} 的位置参数没被读进去,或出界分支写错了"
             );
         }
+    }
+
+    /// 阈值二值化没有恒等参数,单独确认分派臂把 p0/p1 读进去了。
+    #[test]
+    fn shader_adjustable_threshold_reads_positional_params() {
+        let mut img = image::RgbaImage::new(8, 8);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([128, 128, 128, 255]);
+        }
+        let run = |p0: &str, p1: &str| {
+            let mut out = img.clone();
+            apply_effect(
+                &mut out,
+                &Effect {
+                    name: "adjustablethreshold".to_string(),
+                    params: [("p0", p0), ("p1", p1)]
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                },
+            );
+            out
+        };
+        let black = run("0.6", "0.9");
+        let white = run("0.1", "0.4");
+        let mid = run("0.2", "0.8");
+        assert_eq!(black.get_pixel(0, 0).0, [0, 0, 0, 255]);
+        assert_eq!(white.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_ne!(mid.get_pixel(0, 0).0[0], 0, "中间阈值应产生非纯黑的灰度");
     }
 }

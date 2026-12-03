@@ -23,6 +23,7 @@ mod i18n;
 mod i18n_en;
 mod ipc;
 mod mft;
+mod movie;
 mod nameidx;
 mod net;
 mod oneclick;

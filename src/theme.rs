@@ -1,7 +1,7 @@
 //! 全局主题:两套配色,同一套版式。
 //!
-//! - `灰色`(默认):中性灰面(#F3F3F3)+ 选中蓝(#25648B),亮色方案。
-//! - `蓝黑`:同一版式的暗色方案,点缀换成科技感的浅蓝。
+//! - `浅色`(默认):白灰面 + 系统蓝,亮色方案。
+//! - `深色`:深灰面 + 亮蓝,暗色方案。
 //!
 //! 配色通过 `Kind` 在运行时切换(`选项 > 常规`),取色一律走 `theme::p()`,
 //! 不要新增写死颜色的常量。
@@ -18,14 +18,14 @@ pub const IMAGE_RADIUS: u8 = 6;
 /// 当前配色方案。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
-    /// 灰面浅底,默认。
+    /// 浅色方案,默认。
     Gray,
-    /// 蓝黑暗底,科技感点缀。
+    /// 深色方案。
     Blue,
 }
 
 impl Kind {
-    /// 设置项 `ui_theme` 的取值。
+    /// 设置项 `ui_theme` 的取值(沿用旧 key,避免已有设置失效)。
     pub fn key(self) -> &'static str {
         match self {
             Kind::Gray => "gray",
@@ -35,7 +35,7 @@ impl Kind {
 
     pub fn from_key(s: &str) -> Option<Kind> {
         match s {
-            "gray" => Some(Kind::Gray),
+            "gray" | "warm" => Some(Kind::Gray),
             "blue" => Some(Kind::Blue),
             _ => None,
         }
@@ -43,8 +43,16 @@ impl Kind {
 
     pub fn label(self) -> &'static str {
         match self {
-            Kind::Gray => "灰色(默认)",
-            Kind::Blue => "蓝黑",
+            Kind::Gray => "浅色(默认)",
+            Kind::Blue => "深色",
+        }
+    }
+
+    /// 下一档配色(工具栏点击循环用)。
+    pub fn next(self) -> Kind {
+        match self {
+            Kind::Gray => Kind::Blue,
+            Kind::Blue => Kind::Gray,
         }
     }
 }
@@ -103,61 +111,61 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// 灰面:中性灰面 + 选中蓝。
+    /// 浅色:系统灰白底 + 苹果蓝。
     const GRAY: Palette = Palette {
         kind: Kind::Gray,
-        bg: Color32::from_rgb(0xED, 0xED, 0xED),
-        surface: Color32::from_rgb(0xF6, 0xF6, 0xF6),
+        bg: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        card_hover: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        placeholder: Color32::from_rgb(0xDC, 0xDC, 0xDC),
-        stroke: Color32::from_rgb(0xC8, 0xC8, 0xC8),
-        stroke_light: Color32::from_rgb(0xA4, 0xA4, 0xA4),
-        text: Color32::from_rgb(0x2A, 0x2A, 0x2A),
-        muted: Color32::from_rgb(0x66, 0x66, 0x66),
-        faint: Color32::from_rgb(0x96, 0x96, 0x96),
-        accent: Color32::from_rgb(0x25, 0x64, 0x8B),
-        accent_strong: Color32::from_rgb(0x17, 0x4C, 0x6E),
-        accent_soft: Color32::from_rgb(0xD9, 0xE6, 0xEE),
+        card_hover: Color32::from_rgb(0xFA, 0xFA, 0xFC),
+        placeholder: Color32::from_rgb(0xE8, 0xE8, 0xED),
+        stroke: Color32::from_rgb(0xD2, 0xD2, 0xD7),
+        stroke_light: Color32::from_rgb(0xB0, 0xB0, 0xB5),
+        text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
+        muted: Color32::from_rgb(0x6E, 0x6E, 0x73),
+        faint: Color32::from_rgb(0xA1, 0xA1, 0xA6),
+        accent: Color32::from_rgb(0x0A, 0x6E, 0xDB),
+        accent_strong: Color32::from_rgb(0x00, 0x56, 0xB8),
+        accent_soft: Color32::from_rgb(0xE8, 0xF1, 0xFC),
         extreme_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
         widget_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-        widget_hover: Color32::from_rgb(0xE9, 0xF1, 0xF6),
-        widget_active: Color32::from_rgb(0xD9, 0xE6, 0xEE),
-        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 34),
-        badge: Color32::from_rgba_premultiplied(255, 255, 255, 226),
-        badge_mute: Color32::from_rgb(0x8A, 0x8A, 0x8A),
-        warn: Color32::from_rgb(0xB4, 0x53, 0x09),
-        danger: Color32::from_rgb(0xC0, 0x39, 0x2B),
-        success: Color32::from_rgb(0x2E, 0x7D, 0x32),
+        widget_hover: Color32::from_rgb(0xF2, 0xF2, 0xF7),
+        widget_active: Color32::from_rgb(0xE8, 0xF1, 0xFC),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 30),
+        badge: Color32::from_rgba_premultiplied(255, 255, 255, 230),
+        badge_mute: Color32::from_rgb(0x8E, 0x8E, 0x93),
+        warn: Color32::from_rgb(0xB2, 0x50, 0x0A),
+        danger: Color32::from_rgb(0xD1, 0x32, 0x2A),
+        success: Color32::from_rgb(0x1D, 0x8A, 0x45),
         is_light: true,
     };
 
-    /// 蓝黑:同一版式的暗色方案,浅蓝点缀。
+    /// 深色:深空灰底 + 亮蓝。
     const BLUE: Palette = Palette {
         kind: Kind::Blue,
-        bg: Color32::from_rgb(0x0E, 0x14, 0x18),
-        surface: Color32::from_rgb(0x15, 0x1E, 0x24),
-        card: Color32::from_rgb(0x1B, 0x26, 0x2E),
-        card_hover: Color32::from_rgb(0x23, 0x30, 0x39),
-        placeholder: Color32::from_rgb(0x18, 0x22, 0x2A),
-        stroke: Color32::from_rgb(0x2A, 0x3A, 0x45),
-        stroke_light: Color32::from_rgb(0x3D, 0x55, 0x66),
-        text: Color32::from_rgb(0xE3, 0xEE, 0xF6),
-        muted: Color32::from_rgb(0x92, 0xA9, 0xB8),
-        faint: Color32::from_rgb(0x5E, 0x74, 0x84),
-        accent: Color32::from_rgb(0x4F, 0xC3, 0xF7),
-        accent_strong: Color32::from_rgb(0x9B, 0xDD, 0xFF),
-        accent_soft: Color32::from_rgb(0x14, 0x30, 0x40),
-        extreme_bg: Color32::from_rgb(0x0A, 0x10, 0x14),
-        widget_bg: Color32::from_rgb(0x1E, 0x2C, 0x35),
-        widget_hover: Color32::from_rgb(0x27, 0x40, 0x4E),
-        widget_active: Color32::from_rgb(0x2E, 0x55, 0x68),
-        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 120),
-        badge: Color32::from_rgba_premultiplied(0, 0, 0, 170),
-        badge_mute: Color32::from_rgb(0xE1, 0xE1, 0xE1),
-        warn: Color32::from_rgb(0xF0, 0xB4, 0x3C),
-        danger: Color32::from_rgb(0xF0, 0x5A, 0x5A),
-        success: Color32::from_rgb(0x50, 0xC8, 0x78),
+        bg: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+        surface: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+        card: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+        card_hover: Color32::from_rgb(0x44, 0x44, 0x46),
+        placeholder: Color32::from_rgb(0x2C, 0x2C, 0x2E),
+        stroke: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+        stroke_light: Color32::from_rgb(0x54, 0x54, 0x56),
+        text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
+        muted: Color32::from_rgb(0xA1, 0xA1, 0xA6),
+        faint: Color32::from_rgb(0x6E, 0x6E, 0x73),
+        accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
+        accent_strong: Color32::from_rgb(0x64, 0xD2, 0xFF),
+        accent_soft: Color32::from_rgb(0x00, 0x2E, 0x5C),
+        extreme_bg: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+        widget_bg: Color32::from_rgb(0x3A, 0x3A, 0x3C),
+        widget_hover: Color32::from_rgb(0x4A, 0x4A, 0x4C),
+        widget_active: Color32::from_rgb(0x2C, 0x5A, 0x8C),
+        shadow: Color32::from_rgba_premultiplied(0, 0, 0, 150),
+        badge: Color32::from_rgba_premultiplied(0, 0, 0, 180),
+        badge_mute: Color32::from_rgb(0xD1, 0xD1, 0xD6),
+        warn: Color32::from_rgb(0xFF, 0x9F, 0x0A),
+        danger: Color32::from_rgb(0xFF, 0x45, 0x3A),
+        success: Color32::from_rgb(0x30, 0xD1, 0x58),
         is_light: false,
     };
 }

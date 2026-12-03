@@ -313,6 +313,121 @@ fn hue_channel(t: f32, q: f32, p: f32) -> f32 {
     }
 }
 
+/// 涂抹:按双余弦位移采样,强度与尺度分别钳进 0..5、2..40。
+pub fn smudge(img: &mut RgbaImage, strength: f32, scale: f32) {
+    let strength = clamp_lo_hi(strength, 5.0);
+    let scale = if scale < 2.0 {
+        2.0
+    } else if scale > 40.0 {
+        40.0
+    } else {
+        scale
+    };
+    let amp = strength * 5.0 / scale;
+    let src = img.clone();
+    for y in 0..src.height() {
+        for x in 0..src.width() {
+            let fx = x as f32;
+            let fy = y as f32;
+            let wave = (fy / scale).cos() * (fx / (1.2 * scale)).cos();
+            let d = amp * scale * scale * wave;
+            img.put_pixel(x, y, sampled(&src, fx + d, fy + d));
+        }
+    }
+}
+
+/// 把 `v` 绕回 `[0, period)` 区间:负数先加整数倍,超出上界再减整数倍。
+fn wrap_period(v: f32, period: f32) -> f32 {
+    if !(period > 0.0) {
+        return 0.0;
+    }
+    let mut v = v;
+    if v < 0.0 {
+        v += period * (-v / period).ceil();
+    }
+    if v >= period {
+        v -= period * (v / period).floor();
+    }
+    v
+}
+
+/// 螺旋(Hypnotic):以中心为原点做角度-半径扭曲采样,并按半径衰减提亮。
+///
+/// `p0..p5` 依次为:中心横比例、中心纵比例、横向半径、纵向半径、横向相位、纵向相位;
+/// 后两根轴必须落在 `0..=1`,否则整幅原样返回。参考 Picasa 3 同名着色器。
+pub fn hypnotic(img: &mut RgbaImage, p0: f32, p1: f32, rx: f32, ry: f32, ph: f32, pv: f32) {
+    let (w, h) = img.dimensions();
+    let wm1 = w.saturating_sub(1) as f32;
+    let hm1 = h.saturating_sub(1) as f32;
+    // 越界的相位/中心参数按整幅直通处理,这里同样短路。
+    if !(0.0 <= ph && ph <= 1.0 && 0.0 <= pv && pv <= 1.0) {
+        return;
+    }
+    let cx = clamp_lo_hi(w as f32 * p0, wm1);
+    let cy = clamp_lo_hi(h as f32 * p1, hm1);
+    // 半径为 0 时除法失效,同样直通。
+    if !(rx > 0.0 && ry > 0.0) {
+        return;
+    }
+    let rx = clamp_lo_hi(rx, wm1);
+    let ry = clamp_lo_hi(ry, hm1);
+    let src = img.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let u = (x as f32 - cx) / rx;
+            let v = (y as f32 - cy) / ry;
+            let theta = v.atan2(u);
+            let r = (u * u + v * v).sqrt();
+            let gain = 1.0 / r.powf(0.1);
+            let sx = wrap_period((theta.cos() / r + ph) * rx, rx);
+            let sy = wrap_period(ry * (theta.sin() / r + pv), ry);
+            let px = sampled(&src, sx, sy);
+            // 三通道按增益放大后就近取整、超界钳到 255;透明度按参考件的做法置为不透明。
+            let mul = |c: u8| -> u8 {
+                let t = (c as f32 * gain).round();
+                if t >= 256.0 || !t.is_finite() {
+                    255
+                } else if t < 0.0 {
+                    0
+                } else {
+                    t as u8
+                }
+            };
+            *img.get_pixel_mut(x, y) = Rgba([mul(px[0]), mul(px[1]), mul(px[2]), 255]);
+        }
+    }
+}
+
+/// 可调阈值:灰度低于低阈置黑、高于高阈置白,中间线性拉伸到三通道。
+pub fn adjustable_threshold(img: &mut RgbaImage, lo: f32, hi: f32) {
+    let mut lo = clamp_lo_hi(lo, 1.0);
+    let mut hi = clamp_lo_hi(hi, 1.0);
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    let span = hi - lo;
+    for p in img.pixels_mut() {
+        let t = (p[0] as f32 + p[1] as f32 + p[2] as f32) / (3.0 * 255.0);
+        let v = if span <= 0.0 {
+            if t >= hi {
+                1.0
+            } else {
+                0.0
+            }
+        } else if t <= lo {
+            0.0
+        } else if t >= hi {
+            1.0
+        } else {
+            (t - lo) / span
+        };
+        let b = (v * 255.0) as u8;
+        p[0] = b;
+        p[1] = b;
+        p[2] = b;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,5 +684,94 @@ mod tests {
         hsl_filter(&mut a, 9999.0, 0.0, 0.0);
         hsl_filter(&mut b, 180.0, 0.0, 0.0);
         assert_eq!(a.as_raw(), b.as_raw(), "色相偏移应钳进 ±180");
+    }
+
+    #[test]
+    fn smudge_zero_strength_is_identity() {
+        let src = gradient(16, 16);
+        let mut img = src.clone();
+        smudge(&mut img, 0.0, 10.0);
+        assert_eq!(img.as_raw(), src.as_raw(), "零强度应整幅恒等");
+    }
+
+    #[test]
+    fn smudge_shifts_and_clamps_scale() {
+        let src = gradient(24, 24);
+        let mut img = src.clone();
+        smudge(&mut img, 2.0, 10.0);
+        assert_ne!(img.as_raw(), src.as_raw(), "有强度时应产生涂抹位移");
+        assert_only_existing_colors(&img, &src);
+        // 尺度越界钳到边界:2 与 -5 同结果,40 与 99 同结果
+        let mut a = src.clone();
+        let mut b = src.clone();
+        smudge(&mut a, 2.0, 2.0);
+        smudge(&mut b, 2.0, -5.0);
+        assert_eq!(a.as_raw(), b.as_raw(), "尺度下界应钳到 2");
+        let mut c = src.clone();
+        let mut d = src.clone();
+        smudge(&mut c, 2.0, 40.0);
+        smudge(&mut d, 2.0, 99.0);
+        assert_eq!(c.as_raw(), d.as_raw(), "尺度上界应钳到 40");
+    }
+
+    #[test]
+    fn adjustable_threshold_binarises_and_stretches() {
+        // 低于低阈置黑
+        let mut img = RgbaImage::from_pixel(1, 1, Rgba([30, 30, 30, 200]));
+        adjustable_threshold(&mut img, 0.2, 0.8);
+        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 200]);
+        // 高于高阈置白
+        let mut img = RgbaImage::from_pixel(1, 1, Rgba([240, 240, 240, 77]));
+        adjustable_threshold(&mut img, 0.2, 0.8);
+        assert_eq!(img.get_pixel(0, 0).0, [255, 255, 255, 77]);
+        // 中间线性:灰度 128/255 落在 (0.2,0.8) 内,拉伸后仍接近原值
+        let mut img = RgbaImage::from_pixel(1, 1, Rgba([128, 128, 128, 255]));
+        adjustable_threshold(&mut img, 0.2, 0.8);
+        let p = img.get_pixel(0, 0).0;
+        assert_eq!((p[0], p[1], p[2]), (128, 128, 128));
+        assert_eq!(p[3], 255, "透明度必须原样透传");
+    }
+
+    #[test]
+    fn adjustable_threshold_swaps_reversed_thresholds_and_clamps() {
+        // 反序阈值应与正序同结果
+        let mut a = RgbaImage::from_pixel(1, 1, Rgba([128, 128, 128, 255]));
+        let mut b = a.clone();
+        adjustable_threshold(&mut a, 0.2, 0.8);
+        adjustable_threshold(&mut b, 0.8, 0.2);
+        assert_eq!(a.as_raw(), b.as_raw());
+        // 越界阈值钳进 0..1:0/1 与 -5/9 同结果
+        let mut c = a.clone();
+        adjustable_threshold(&mut c, -5.0, 9.0);
+        assert_eq!(a.as_raw(), c.as_raw());
+    }
+
+    #[test]
+    fn hypnotic_basic_behavior() {
+        let sample = || {
+            let mut img = RgbaImage::new(24, 24);
+            for y in 0..24u32 {
+                for x in 0..24u32 {
+                    img.put_pixel(
+                        x,
+                        y,
+                        Rgba([(x * 9 + y) as u8, (y * 7 + 3) as u8, (x * 3 + y * 5) as u8, 200]),
+                    );
+                }
+            }
+            img
+        };
+        // 相位越界 / 零半径都应整幅直通
+        let mut gated = sample();
+        hypnotic(&mut gated, 0.5, 0.5, 12.0, 12.0, 1.5, 0.5);
+        assert_eq!(gated.as_raw(), sample().as_raw());
+        let mut zero = sample();
+        hypnotic(&mut zero, 0.5, 0.5, 0.0, 12.0, 0.5, 0.5);
+        assert_eq!(zero.as_raw(), sample().as_raw());
+        // 正常参数必须改变像素,且输出透明度置为不透明
+        let mut out = sample();
+        hypnotic(&mut out, 0.5, 0.5, 12.0, 12.0, 0.5, 0.5);
+        assert_ne!(out.as_raw(), sample().as_raw());
+        assert!(out.pixels().all(|p| p[3] == 255));
     }
 }
