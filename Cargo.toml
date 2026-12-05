@@ -38,6 +38,8 @@ windows-service = "0.8"
 # 想要体积小、依赖少的构建,用 `cargo build --no-default-features`。
 default = ["ai"]
 ai = ["dep:ort"]
+# MCP 服务端(--mcp):把图库能力暴露给外部代理;默认不编,需要时显式开。
+mcp = []
 
 [dependencies.ort]
 version = "2.0.0-rc.10"

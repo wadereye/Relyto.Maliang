@@ -22,6 +22,8 @@ mod hash;
 mod i18n;
 mod i18n_en;
 mod ipc;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod mft;
 mod movie;
 mod nameidx;
@@ -554,6 +556,7 @@ fn handle_cli(args: &[String]) -> bool {
                 ("--mft-check", t("校验名字索引")),
                 ("--export-assets [路径]", t("导出资源包")),
                 ("--import-assets <路径>", t("导入资源包")),
+                ("--mcp [--http=端口]", t("MCP 服务端(供外部代理驱动图库)")),
             ] {
                 let cmd = t(cmd);
                 println!("  {cmd:<28} {desc}");
@@ -570,6 +573,46 @@ fn handle_cli(args: &[String]) -> bool {
                 )
             );
             true
+        }
+        // MCP 服务端:把图库能力暴露给外部代理 goose / Claude Desktop 等。
+        "--mcp" => {
+            #[cfg(feature = "mcp")]
+            {
+                // args 含 flag 本身:--mcp 在 0 位,端口参数在 1/2 位。
+                let port = args
+                    .get(1)
+                    .and_then(|s| s.strip_prefix("--http="))
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .or_else(|| {
+                        if args.get(1).map(|s| s.as_str()) == Some("--http") {
+                            args.get(2).and_then(|s| s.parse::<u16>().ok())
+                        } else {
+                            None
+                        }
+                    });
+                let store = match db::Store::open() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("{}", t_with("打开索引库失败:{e}", &[("e", format!("{e:#}"))]));
+                        std::process::exit(1);
+                    }
+                };
+                match port {
+                    Some(p) => {
+                        if let Err(e) = mcp::serve_http(store, p) {
+                            eprintln!("{}", t_with("MCP HTTP 服务失败:{e}", &[("e", e.to_string())]));
+                            std::process::exit(1);
+                        }
+                    }
+                    None => mcp::serve_stdio(store),
+                }
+                true
+            }
+            #[cfg(not(feature = "mcp"))]
+            {
+                eprintln!("{}", t("当前构建未启用 mcp 功能(cargo build --features mcp)"));
+                std::process::exit(1);
+            }
         }
         _ => false,
     }

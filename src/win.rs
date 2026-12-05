@@ -960,8 +960,16 @@ pub fn service_stop() -> Result<(), String> {
             )
         } {
             Ok(h) => ScHandle(h),
-            // 压根没注册 = 没有可停的东西,和卸载一样保持幂等。
-            Err(_) => return Ok(()),
+            // 压根没注册 = 没有可停的东西,保持幂等;
+            // 「有注册但没权限」必须报错,不能谎报已停止。
+            Err(e) => {
+                use windows::core::HRESULT;
+                use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+                if e.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) {
+                    return Ok(());
+                }
+                return Err(t_with("打开索引服务失败: {e}", &[("e", e.to_string())]));
+            }
         };
         if stop_and_wait(&svc) {
             Ok(())
@@ -1055,8 +1063,17 @@ pub fn service_uninstall() -> Result<(), String> {
             )
         } {
             Ok(h) => ScHandle(h),
-            // 打不开就当已卸载:卸载要幂等,重复点不该报错。
-            Err(_) => return Ok(()),
+            // 打不开分两种:真没注册(幂等成功)与「有注册但没权限」
+            // (非提权直接跑本命令时就是这样)。后者必须报错 ——
+            // 谎报「已卸载」会让用户以为撤销成功,实际服务还在。
+            Err(e) => {
+                use windows::core::HRESULT;
+                use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+                if e.code() == HRESULT::from_win32(ERROR_SERVICE_DOES_NOT_EXIST.0) {
+                    return Ok(());
+                }
+                return Err(t_with("打开索引服务失败: {e}", &[("e", e.to_string())]));
+            }
         };
         let _ = stop_and_wait(&svc);
         // SAFETY: 删注册。
