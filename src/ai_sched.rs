@@ -461,8 +461,7 @@ fn worker(
 ) {
     crate::win::set_current_thread_priority(crate::win::Priority::BelowNormal);
     let mut runner = Runner::default();
-    // 未就绪的连退次数:连退到上限就睡满 30 秒,平时只等 2 秒 ——
-    // 用户刚点完「下载模型」时不该让他等半分钟才看到进度。
+    // 模型未就绪的连退次数(到上限转长睡)。
     let mut not_ready = 0u32;
     loop {
         if quit.load(Ordering::Relaxed) {
@@ -474,8 +473,7 @@ fn worker(
         if release.swap(false, Ordering::AcqRel) {
             runner.clear();
         }
-        // 模型未就绪是常态(用户没下模型):每 2 秒去摸一遍模型目录、
-        // 重算一遍签名纯属空转,连退几次后转长睡。
+        // 未就绪是常态:连退几次后转长睡,别高频摸模型目录。
         if !crate::ai_models::stage_ready(&store, stage) {
             runner.clear();
             busy.leave(stage);
@@ -547,8 +545,7 @@ impl AiSched {
         let service = crate::db::service_mode();
         let enabled = enabled && !service;
         let _ = ai_queue::seed_priority_rules(&store);
-        // 词表是 `stage_ready(Tags)` 的前置之一,但没装标签模型时补它是白写
-        // 一次库(每次启动都重写 126 行 + 提交事务)。缺了才补。
+        // 词表是 `stage_ready(Tags)` 的前置,缺了才补(否则每次启动白写一次库)。
         if crate::ai_tags::label_count(&store) == 0 {
             let _ = crate::ai_tags::seed_labels(&store);
         }

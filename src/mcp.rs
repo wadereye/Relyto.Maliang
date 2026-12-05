@@ -1,13 +1,4 @@
-//! MCP 服务端:把图库能力暴露给外部代理 goose / Claude Desktop 等。
-//!
-//! 两种传输:`--mcp` 走 stdio(每行一条 JSON-RPC 2.0 消息,客户端拉起);
-//! `--mcp --http <端口>` 在本机回环起 HTTP(POST /mcp 收 JSON-RPC 数组,
-//! 响应 `application/json`)。
-//!
-//! 协议层与工具层分离:`handle`/`parse_request` 是纯函数,可单测;
-//! `serve_stdio`/`serve_http` 只管管道与套接字搬运。
-//! 写类工具(set_photo_filters / add_tag / create_album)默认 dry_run,
-//! 真执行必须显式传 `dry_run=false`,防外部代理误伤。
+//! MCP 服务端:stdio 或本机回环 HTTP 两种传输,写类工具默认 dry_run。
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::Arc;
@@ -425,8 +416,7 @@ pub fn parse_request(line: &str) -> Result<Option<Request>, String> {
     let v = parse(line)?;
     let method = v.get("method").and_then(|m| m.as_str());
     let Some(method) = method else {
-        // notifications/initialized 等通知没有 method 字段?通知也有 method;
-        // 没有 method 的合法请求不存在,按非法处理。
+        // 通知也带 method;缺 method 的请求一律按非法处理。
         return Err("缺少 method 字段".into());
     };
     let id = v.get("id").cloned();

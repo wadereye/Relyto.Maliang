@@ -404,8 +404,7 @@ pub fn defer_batch(store: &Store, stage: Stage, ids: &[i64], model_ver: &str) ->
 }
 
 /// 删除本版已完成却仍留在队列里的行(版本切换后的残留)。
-/// 先只读问一句有没有残留:没有就完全不碰写连接(worker 每轮都调,
-/// 空库上白抢写锁会把界面写操作堵住)。
+/// 无残留时不碰写连接,免得每轮空抢写锁。
 pub fn purge_done(store: &Store, stage: Stage, model_ver: &str) -> Result<()> {
     let stale: i64 = store.read(|conn| {
         conn.query_row(

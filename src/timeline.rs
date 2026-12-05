@@ -648,16 +648,13 @@ pub fn import_xmp(store: &Store, id: i64, path: &str) -> Result<(bool, usize)> {
 /// 批量导入所有未处理照片(`xmp_imported=0`)的 XMP sidecar。
 /// 返回 (导入星标的照片数, 导入标签的照片数)。用于启动时静默增量 + 菜单手动触发。
 pub fn import_xmp_batch(store: &Store, limit: usize) -> Result<(usize, usize)> {
-    // 只处理真正带 sidecar 的行:绝大多数照片没有 .xmp,逐行试错 open
-    // 等于把整库挨个摸一遍。判据按「同目录有没有 .xmp」,与 `import_xmp`
-    // 实际读 `<主名>.xmp` 的口径一致。
+    // 只处理同目录带 sidecar 的行,口径与 `import_xmp` 一致。
     let pending: Vec<(i64, String)> = sidecar_rows(store, limit);
     if pending.is_empty() {
         return Ok((0, 0));
     }
     let (mut stars, mut tagged) = (0usize, 0usize);
-    // 处理过的 id 攒一批,最后一把标完:逐行 `store.write` 会独占写连接,
-    // 十万张就是十万次事务,后台导入能把整个界面拖住。
+    // 处理过的 id 攒一批再标,免得逐行抢写连接。
     let mut done_ids: Vec<i64> = Vec::with_capacity(pending.len().min(4096));
     for (id, path) in pending {
         let (s, t) = import_xmp(store, id, &path)?;
@@ -677,10 +674,6 @@ pub fn import_xmp_batch(store: &Store, limit: usize) -> Result<(usize, usize)> {
 }
 
 /// 待导入 XMP 的行:同目录里存在 `.xmp` 的才进队列(同一父目录只枚举一次)。
-///
-/// 口径与 [`import_xmp`] 实际读的 `<主名>.xmp` 对齐:目录里**任何** `.xmp`
-/// 都算「这个目录用了 sidecar」,该目录下的行全部进队列,由 `import_xmp`
-/// 自己判断单个文件有没有(没有就原样返回,不写库)。
 fn sidecar_rows(store: &Store, limit: usize) -> Vec<(i64, String)> {
     let rows: Vec<(i64, String)> = store.read(|conn| -> Result<Vec<(i64, String)>> {
         let mut st = conn.prepare("SELECT id, path FROM photos WHERE xmp_imported=0 LIMIT ?1")?;
@@ -1422,8 +1415,7 @@ mod tests {
         let (s3, t3) = import_xmp_batch(&store, 100).unwrap();
         assert_eq!((s3, t3), (1, 1));
 
-        // 4. 同目录里没有 sidecar 的行:不进队列,`xmp_imported` 原样留着 ——
-        //    以后往这个目录补一个 .xmp 还能正常导入(不会被提前标掉)。
+        // 4. 同目录没有 sidecar 的行不进队列,`xmp_imported` 原样留着。
         let dir2 = dir.join("noside");
         std::fs::create_dir_all(&dir2).unwrap();
         let p2 = dir2.join("b.jpg");

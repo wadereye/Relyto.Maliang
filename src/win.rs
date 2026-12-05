@@ -1063,9 +1063,7 @@ pub fn service_uninstall() -> Result<(), String> {
             )
         } {
             Ok(h) => ScHandle(h),
-            // 打不开分两种:真没注册(幂等成功)与「有注册但没权限」
-            // (非提权直接跑本命令时就是这样)。后者必须报错 ——
-            // 谎报「已卸载」会让用户以为撤销成功,实际服务还在。
+            // 打不开分两种:真没注册(幂等成功)与「有注册但没权限」(必须报错)。
             Err(e) => {
                 use windows::core::HRESULT;
                 use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;

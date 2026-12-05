@@ -435,8 +435,7 @@ pub struct ScanControl {
     total: AtomicUsize,
     /// 已处理文件数。
     done: AtomicUsize,
-    /// 目录枚举阶段已看过的条目数(`total` 未知,只用于报「已枚举 N」。
-    /// 单独一个计数器,不能混进 `done` —— 那会污染进度百分比的分子)。
+    /// 目录枚举阶段已看过的条目数(不进 `done`,免污染进度百分比)。
     visited: AtomicUsize,
     /// `1.0/total` 的倒数缓存。
     inv_total: AtomicU64,
@@ -788,8 +787,7 @@ pub fn scan_dir_ctrl(
             .map(|e| e.path().to_path_buf());
         for p in it {
             visit_counter += 1;
-            // 遍历阶段也报数:全盘枚举要几十秒,期间 `total` 还是 0、进度条恒 0%,
-            // 看着像卡死。计数只进 `visited`(不动 `done`),否则会把百分比污染。
+            // 枚举阶段也报数(只进 `visited`,不动 `done`)。
             if visit_counter % 512 == 0 {
                 ctrl.visited.store(visit_counter, Ordering::Relaxed);
             }
@@ -1095,9 +1093,8 @@ fn store_insert_gated(store: &Store, records: &[Record], gate: &crate::db::Scope
         store.write(|conn| -> Result<()> {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
             let tx = conn.unchecked_transaction()?;
-            // `thumb_ok` 的回退与 `promote_photos` 同口径:「内容改过」或
-            // 「这次该派生」都把 `thumb_ok` 退回 0,让缩略图队列重新认领这一行 ——
-            // 缓存文件被外部清掉时,台账还说「已生成」,格子会一直停在载入中。
+            // `thumb_ok` 的回退与 `promote_photos` 同口径:内容改过或该派生时
+            // 退回 0,让缩略图队列重新认领这一行。
             let mut st = tx.prepare_cached(
                 "INSERT INTO photos(path,parent,mtime,size,star,thumb_ok,uid64,kind,ext,rich_state)
                  VALUES(:path,:parent,:mtime,:size,0,0,:uid,:kind,:ext,:rich)

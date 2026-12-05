@@ -1807,10 +1807,8 @@ impl Store {
              CREATE UNIQUE INDEX IF NOT EXISTS idx_pool_value ON string_pool(pool, value);",
         );
         // 建在迁移列上的索引一律排在 ALTER 之后(同上的旧库坑)。
-        // rich_state 是派生队列的取行条件,ext 是快查的过滤条件,都要走索引。
-        // `thumb_pending` 给闲时补齐用:那个队列按 `thumb_ok=0` 取行、按 id 顺序
-        // 消化,没有这条索引时每次取行都要全表扫 + 临时 B 树排序(十万行库上
-        // 单轮 33ms,后台每 120ms 一轮就是持续的 CPU)。
+        // rich_state / ext 是队列与快查的过滤条件,thumb_pending 供闲时补齐按
+        // `thumb_ok=0` 取行,都要走索引。
         let _ = conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_photos_rich_state ON photos(rich_state);
              CREATE INDEX IF NOT EXISTS idx_photos_ext ON photos(ext);
@@ -2120,11 +2118,6 @@ impl Store {
     }
 
     /// 监听文件夹及其照片数(含子文件夹;文件夹管理器列表面板)。
-    ///
-    /// 计数按 `path` 前缀在 SQL 里**一次扫描**出全部结果:逐根
-    /// `COUNT(*) ... LIKE` 要把整表扫 N 遍(每遍都带隐藏目录谓词),
-    /// 根一多就把界面拖住。口径与旧写法逐字一致(匹配 `path`、不过滤隐藏
-    /// 目录),只把 N 次查询压成 1 次。
     pub fn watched_stats(&self) -> Vec<(String, usize)> {
         self.read(|conn| {
             let mut st = match conn.prepare("SELECT path FROM watched ORDER BY path") {
@@ -3908,8 +3901,7 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
-        // 坏文件台账同 `missing_idle`:排除挪到 Rust 侧,免每轮物化台账 +
-        // 全表 upper()。
+        // 坏文件台账同 `missing_idle`:排除在 Rust 侧过滤。
         let mut sql = String::from(
             "SELECT p.id, p.path FROM photos p
              LEFT JOIN thumb_tiers t ON t.photo_id=p.id AND t.tier=?1
@@ -3962,23 +3954,13 @@ impl Store {
             .collect()
     }
 
-    /// 闲时低速补齐:既不在常用/导入目录、又不在排除名单里的普通照片。
-    ///
-    /// 只在派生队列排空之后由后台调用,每轮固定一小批,不跟用户眼前的图
-    /// 或常用目录抢时间。按最近变更优先取,让全盘的重复检测、首页与时间线
-    /// 数据最终补齐;排除名单在 Rust 侧过滤(名单来自设置,SQL 里查不到)。
+    /// 闲时低速补齐:缺缓存的普通照片,按 id 顺序每轮取一小批。
     pub fn missing_idle(&self, skip: &[i64], limit: usize) -> Vec<(i64, String)> {
         if limit == 0 {
             return Vec::new();
         }
-        // 判据是 `thumb_ok=0`(缺缓存就补),不再叠加 `rich_state=0`:
-        // 用户点进某个目录时 `promote_dir` 会把整棵子树抬成待派生,那些行
-        // 于是同时命中两条队列 —— 闲时补齐又把它们重做一遍。
-        // 坏文件台账的排除也挪到 Rust 侧(见下方 `bad` 过滤):SQL 里的
-        // `upper(path) NOT IN (SELECT upper(path) …)` 每轮都要物化整个台账
-        // 再对每行算一次 upper(),取一行也得先扫全表。台账才一千行,内存里判更快。
-        // 排序按 id(缓存文件名就是 id),走 `idx_photos_thumb_pending`,
-        // 免掉十万行上的临时 B 树排序。
+        // 只按 `thumb_ok=0` 取行(叠加 `rich_state=0` 会让被 `promote_dir`
+        // 抬起的行同时命中两条队列);坏文件台账与排除目录在 Rust 侧过滤。
         let mut sql = String::from(
             "SELECT id, path, parent FROM photos
              WHERE thumb_ok=0",
@@ -5021,9 +5003,7 @@ pub fn common_dirs(store: &Store) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// 测试环境把数据目录指向固定空目录,隔离本机已装模型对
-/// `stage_version`/`stage_signature` 等真实路径解析的干扰
-/// (各测试线程独立进程,一次性设置即安全;幂等,重复调用无副作用)。
+/// 测试环境把数据目录指向固定空目录,隔离本机已装模型的干扰(幂等)。
 #[cfg(test)]
 pub fn isolate_data_dir() {
     use std::sync::{Mutex, Once};
