@@ -1192,6 +1192,7 @@ mod tests {
     use super::*;
 
     fn test_store() -> Store {
+        crate::db::isolate_data_dir();
         Store::open_mem().unwrap()
     }
 

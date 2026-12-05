@@ -435,6 +435,9 @@ pub struct ScanControl {
     total: AtomicUsize,
     /// 已处理文件数。
     done: AtomicUsize,
+    /// 目录枚举阶段已看过的条目数(`total` 未知,只用于报「已枚举 N」。
+    /// 单独一个计数器,不能混进 `done` —— 那会污染进度百分比的分子)。
+    visited: AtomicUsize,
     /// `1.0/total` 的倒数缓存。
     inv_total: AtomicU64,
     /// 取消标志(1 字节原子标志)。
@@ -454,6 +457,7 @@ impl ScanControl {
         ScanControl {
             total: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
+            visited: AtomicUsize::new(0),
             inv_total: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
             check_every: 64,
@@ -484,6 +488,11 @@ impl ScanControl {
             return 0.0;
         }
         (self.done.load(Ordering::Relaxed) as f64 * inv).clamp(0.0, 1.0) as f32
+    }
+
+    /// 枚举阶段已看过的条目数(遍历期用它报数,不进百分比)。
+    pub fn visited(&self) -> usize {
+        self.visited.load(Ordering::Relaxed)
     }
 
     /// 已处理 / 总数。
@@ -779,6 +788,11 @@ pub fn scan_dir_ctrl(
             .map(|e| e.path().to_path_buf());
         for p in it {
             visit_counter += 1;
+            // 遍历阶段也报数:全盘枚举要几十秒,期间 `total` 还是 0、进度条恒 0%,
+            // 看着像卡死。计数只进 `visited`(不动 `done`),否则会把百分比污染。
+            if visit_counter % 512 == 0 {
+                ctrl.visited.store(visit_counter, Ordering::Relaxed);
+            }
             if ctrl.should_stop(visit_counter) {
                 break 'outer;
             }
@@ -794,6 +808,8 @@ pub fn scan_dir_ctrl(
     }
     let total = candidates.len();
     ctrl.set_total(total);
+    // 枚举结束,清掉遍历计数(UI 据此从「已枚举」切回百分比)。
+    ctrl.visited.store(0, Ordering::Relaxed);
 
     let counter = Arc::new(AtomicUsize::new(0));
     let unchanged = Arc::new(AtomicUsize::new(0));
@@ -1079,6 +1095,9 @@ fn store_insert_gated(store: &Store, records: &[Record], gate: &crate::db::Scope
         store.write(|conn| -> Result<()> {
             conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
             let tx = conn.unchecked_transaction()?;
+            // `thumb_ok` 的回退与 `promote_photos` 同口径:「内容改过」或
+            // 「这次该派生」都把 `thumb_ok` 退回 0,让缩略图队列重新认领这一行 ——
+            // 缓存文件被外部清掉时,台账还说「已生成」,格子会一直停在载入中。
             let mut st = tx.prepare_cached(
                 "INSERT INTO photos(path,parent,mtime,size,star,thumb_ok,uid64,kind,ext,rich_state)
                  VALUES(:path,:parent,:mtime,:size,0,0,:uid,:kind,:ext,:rich)
@@ -1090,7 +1109,11 @@ fn store_insert_gated(store: &Store, records: &[Record], gate: &crate::db::Scope
                           AND photos.rich_state<>3 THEN 1
                      WHEN :rich<>1 THEN photos.rich_state
                      WHEN photos.rich_state=0 THEN 1
-                     ELSE photos.rich_state END",
+                     ELSE photos.rich_state END,
+                   thumb_ok=CASE
+                     WHEN photos.mtime<>:mtime AND photos.rich_state<>3 THEN 0
+                     WHEN :rich=1 THEN 0
+                     ELSE photos.thumb_ok END",
             )?;
             for r in chunk {
                 // uid64 = fnv1a64(path|size|mtime)。

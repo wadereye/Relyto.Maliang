@@ -1033,6 +1033,8 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("正在{p1}{scope}…", "{p1}{scope} in progress…"),
 ("正在{scope}…", "{scope} in progress…"),
 ("正在{verb}… {pct}%", "{verb} in progress… {pct}%"),
+("正在{verb}… 已发现 {visited}", "{verb} in progress… found {visited}"),
+("正在枚举目录,{p1} 张候选", "Enumerating directories, {p1} candidates"),
 ("正在下载 {file}… {pct}% ({p1}/{p2}) {which}", "Downloading {file}… {pct}% ({p1}/{p2}) {which}"),
 ("正在下载 {file}… 已收到 {p1} {which}", "Downloading {file}… received {p1} {which}"),
 ("正在下载人脸模型 {file}… {pct}%", "Downloading face model {file}… {pct}%"),

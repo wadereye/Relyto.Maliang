@@ -1808,9 +1808,13 @@ impl Store {
         );
         // 建在迁移列上的索引一律排在 ALTER 之后(同上的旧库坑)。
         // rich_state 是派生队列的取行条件,ext 是快查的过滤条件,都要走索引。
+        // `thumb_pending` 给闲时补齐用:那个队列按 `thumb_ok=0` 取行、按 id 顺序
+        // 消化,没有这条索引时每次取行都要全表扫 + 临时 B 树排序(十万行库上
+        // 单轮 33ms,后台每 120ms 一轮就是持续的 CPU)。
         let _ = conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_photos_rich_state ON photos(rich_state);
              CREATE INDEX IF NOT EXISTS idx_photos_ext ON photos(ext);
+             CREATE INDEX IF NOT EXISTS idx_photos_thumb_pending ON photos(thumb_ok, id);
              CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
              CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
              CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster);
@@ -2116,6 +2120,11 @@ impl Store {
     }
 
     /// 监听文件夹及其照片数(含子文件夹;文件夹管理器列表面板)。
+    ///
+    /// 计数按 `path` 前缀在 SQL 里**一次扫描**出全部结果:逐根
+    /// `COUNT(*) ... LIKE` 要把整表扫 N 遍(每遍都带隐藏目录谓词),
+    /// 根一多就把界面拖住。口径与旧写法逐字一致(匹配 `path`、不过滤隐藏
+    /// 目录),只把 N 次查询压成 1 次。
     pub fn watched_stats(&self) -> Vec<(String, usize)> {
         self.read(|conn| {
             let mut st = match conn.prepare("SELECT path FROM watched ORDER BY path") {
@@ -2128,17 +2137,50 @@ impl Store {
                 .map(|rows| rows.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default();
             drop(st);
+            if paths.is_empty() {
+                return Vec::new();
+            }
+            // 每根一条前缀条件,一次扫描出全部命中行。
+            let mut sql = String::from("SELECT p.path FROM photos p WHERE ");
+            let mut params: Vec<String> = Vec::with_capacity(paths.len());
+            for (i, p) in paths.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" OR ");
+                }
+                let like = format!("{}%", like_escape(p));
+                sql.push_str(&format!("p.path LIKE ?{} ESCAPE '\\'", i + 1));
+                params.push(like);
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                params.iter().map(|p| p as &dyn rusqlite::ToSql).collect();
+            // 命中的行 → 归到它属于哪个监听根(取最长前缀命中,根之间互不重叠)。
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::with_capacity(paths.len());
+            if let Ok(mut rows) = conn.prepare(&sql) {
+                if let Ok(it) = rows.query_map(refs.as_slice(), |r| r.get::<_, String>(0)) {
+                    for path in it.flatten() {
+                        let lower = path.to_ascii_lowercase();
+                        let mut best: Option<(usize, &String)> = None;
+                        for p in &paths {
+                            let pl = p.to_ascii_lowercase();
+                            if lower.starts_with(&pl) {
+                                let longer = best.map(|(n, _)| n).unwrap_or(0);
+                                if pl.len() > longer {
+                                    best = Some((pl.len(), p));
+                                }
+                            }
+                        }
+                        if let Some((_, root)) = best {
+                            *counts.entry(root.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
             paths
                 .into_iter()
                 .map(|p| {
-                    let n: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM photos WHERE path LIKE ?1 ESCAPE '\\'",
-                            rusqlite::params![format!("{}%", like_escape(&p))],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    (p, n as usize)
+                    let n = counts.get(&p).copied().unwrap_or(0);
+                    (p, n)
                 })
                 .collect()
         })
@@ -3866,11 +3908,12 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
+        // 坏文件台账同 `missing_idle`:排除挪到 Rust 侧,免每轮物化台账 +
+        // 全表 upper()。
         let mut sql = String::from(
             "SELECT p.id, p.path FROM photos p
              LEFT JOIN thumb_tiers t ON t.photo_id=p.id AND t.tier=?1
-             WHERE t.photo_id IS NULL
-               AND upper(p.path) NOT IN (SELECT upper(path) FROM bad_media)",
+             WHERE t.photo_id IS NULL",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(tier as i64)];
         let dirs: Vec<&String> = dirs
@@ -3894,9 +3937,10 @@ impl Store {
         sql.push_str(" ORDER BY ");
         sql.push_str(&priority_order);
         sql.push_str("p.id");
-        params.push(Box::new(limit as i64));
+        // 多取一些:坏文件台账在 Rust 侧才过滤,得留出被剔掉的余量。
+        params.push(Box::new(limit as i64 * 4));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
-        self.read(move |conn| {
+        let cand: Vec<(i64, String)> = self.read(move |conn| {
             let mut st = match conn.prepare(&sql) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
@@ -3906,7 +3950,16 @@ impl Store {
                 .ok()
                 .map(|it| it.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
-        })
+        });
+        let bad: std::collections::HashSet<String> = self
+            .bad_media()
+            .into_iter()
+            .map(|b| b.path.to_uppercase())
+            .collect();
+        cand.into_iter()
+            .filter(|(_, path)| !bad.contains(&path.to_uppercase()))
+            .take(limit)
+            .collect()
     }
 
     /// 闲时低速补齐:既不在常用/导入目录、又不在排除名单里的普通照片。
@@ -3918,10 +3971,17 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
+        // 判据是 `thumb_ok=0`(缺缓存就补),不再叠加 `rich_state=0`:
+        // 用户点进某个目录时 `promote_dir` 会把整棵子树抬成待派生,那些行
+        // 于是同时命中两条队列 —— 闲时补齐又把它们重做一遍。
+        // 坏文件台账的排除也挪到 Rust 侧(见下方 `bad` 过滤):SQL 里的
+        // `upper(path) NOT IN (SELECT upper(path) …)` 每轮都要物化整个台账
+        // 再对每行算一次 upper(),取一行也得先扫全表。台账才一千行,内存里判更快。
+        // 排序按 id(缓存文件名就是 id),走 `idx_photos_thumb_pending`,
+        // 免掉十万行上的临时 B 树排序。
         let mut sql = String::from(
             "SELECT id, path, parent FROM photos
-             WHERE rich_state=0 AND thumb_ok=0
-               AND upper(path) NOT IN (SELECT upper(path) FROM bad_media)",
+             WHERE thumb_ok=0",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if !skip.is_empty() {
@@ -3931,11 +3991,7 @@ impl Store {
                 params.len()
             ));
         }
-        sql.push_str(
-            " ORDER BY CASE WHEN mtime >= 100000000000000 THEN mtime / 1000000
-                            WHEN mtime >= 100000000000 THEN mtime / 1000
-                            ELSE mtime END DESC, id",
-        );
+        sql.push_str(" ORDER BY id");
         params.push(Box::new(limit as i64 * 4));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
         let cand: Vec<(i64, String, String)> = self.read(|conn| {
@@ -3949,9 +4005,16 @@ impl Store {
                 .map(|it| it.filter_map(|r| r.ok()).collect())
                 .unwrap_or_default()
         });
+        // 台账一次读进内存(路径转大写,与原来的 upper() 口径一致)。
+        let bad: std::collections::HashSet<String> = self
+            .bad_media()
+            .into_iter()
+            .map(|b| b.path.to_uppercase())
+            .collect();
         let excl = crate::scan::Exclusions::from_store(self);
         cand.into_iter()
             .filter(|(_, _, parent)| excl.exclude_layer_dir(Path::new(parent)).is_none())
+            .filter(|(_, path, _)| !bad.contains(&path.to_uppercase()))
             .take(limit)
             .map(|(id, path, _)| (id, path))
             .collect()
@@ -4309,6 +4372,7 @@ impl Store {
                 .execute(
                     "UPDATE photos SET rich_state=?1
                      WHERE rich_state=0
+                       AND thumb_ok=0
                        AND path NOT IN (SELECT path FROM bad_media)
                        AND (parent LIKE ?2 ESCAPE '\\' OR parent LIKE ?3 ESCAPE '\\')",
                     rusqlite::params![RICH_PENDING, eq, sub],
@@ -4955,6 +5019,23 @@ pub fn common_dirs(store: &Store) -> Vec<(String, PathBuf)> {
         }
     }
     out
+}
+
+/// 测试环境把数据目录指向固定空目录,隔离本机已装模型对
+/// `stage_version`/`stage_signature` 等真实路径解析的干扰
+/// (各测试线程独立进程,一次性设置即安全;幂等,重复调用无副作用)。
+#[cfg(test)]
+pub fn isolate_data_dir() {
+    use std::sync::{Mutex, Once};
+    static INIT: Once = Once::new();
+    static LOCK: Mutex<()> = Mutex::new(());
+    INIT.call_once(|| {
+        let _guard = LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join("maliang-test-data");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("MALIANG_DATA_DIR", &dir);
+    });
 }
 
 #[cfg(test)]

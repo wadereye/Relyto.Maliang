@@ -55,7 +55,7 @@ const MTIME_SQL: &str = "CASE WHEN p.mtime >= 100000000000000 THEN p.mtime / 100
 /// 截图 / PNG / 视频永远没有 EXIF,不兜底整个时间线就只剩「未知时间」。
 /// `mtime <= 0` 落成 NULL:那是真没有时间,不能编一个 1970 年出来。
 /// Rust 侧的月份桶见 `month_from_mtime`,必须与这里同一口径。
-fn time_key_sql() -> String {
+pub fn time_key_sql() -> String {
     format!(
         "COALESCE(NULLIF(p.taken_utc,''), CASE WHEN {MTIME_SQL} > 0 \
          THEN strftime('%Y-%m-%dT%H:%M:%S', {MTIME_SQL}, 'unixepoch', 'localtime') END)"
@@ -648,15 +648,18 @@ pub fn import_xmp(store: &Store, id: i64, path: &str) -> Result<(bool, usize)> {
 /// 批量导入所有未处理照片(`xmp_imported=0`)的 XMP sidecar。
 /// 返回 (导入星标的照片数, 导入标签的照片数)。用于启动时静默增量 + 菜单手动触发。
 pub fn import_xmp_batch(store: &Store, limit: usize) -> Result<(usize, usize)> {
-    let rows: Vec<(i64, String)> = store.read(|conn| -> Result<Vec<(i64, String)>> {
-        let mut st = conn.prepare("SELECT id, path FROM photos WHERE xmp_imported=0 LIMIT ?1")?;
-        let it = st.query_map([limit.min(1_000_000_000) as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
-        Ok(it.filter_map(|r| r.ok()).collect())
-    })?;
+    // 只处理真正带 sidecar 的行:绝大多数照片没有 .xmp,逐行试错 open
+    // 等于把整库挨个摸一遍。判据按「同目录有没有 .xmp」,与 `import_xmp`
+    // 实际读 `<主名>.xmp` 的口径一致。
+    let pending: Vec<(i64, String)> = sidecar_rows(store, limit);
+    if pending.is_empty() {
+        return Ok((0, 0));
+    }
     let (mut stars, mut tagged) = (0usize, 0usize);
-    for (id, path) in rows {
+    // 处理过的 id 攒一批,最后一把标完:逐行 `store.write` 会独占写连接,
+    // 十万张就是十万次事务,后台导入能把整个界面拖住。
+    let mut done_ids: Vec<i64> = Vec::with_capacity(pending.len().min(4096));
+    for (id, path) in pending {
         let (s, t) = import_xmp(store, id, &path)?;
         if s {
             stars += 1;
@@ -664,15 +667,73 @@ pub fn import_xmp_batch(store: &Store, limit: usize) -> Result<(usize, usize)> {
         if t > 0 {
             tagged += 1;
         }
-        store.write(|conn| -> Result<()> {
-            conn.execute(
-                "UPDATE photos SET xmp_imported=1 WHERE id=?1",
-                rusqlite::params![id],
-            )?;
-            Ok(())
-        })?;
+        done_ids.push(id);
+        if done_ids.len() >= 512 {
+            mark_xmp_done(store, &mut done_ids);
+        }
     }
+    mark_xmp_done(store, &mut done_ids);
     Ok((stars, tagged))
+}
+
+/// 待导入 XMP 的行:同目录里存在 `.xmp` 的才进队列(同一父目录只枚举一次)。
+///
+/// 口径与 [`import_xmp`] 实际读的 `<主名>.xmp` 对齐:目录里**任何** `.xmp`
+/// 都算「这个目录用了 sidecar」,该目录下的行全部进队列,由 `import_xmp`
+/// 自己判断单个文件有没有(没有就原样返回,不写库)。
+fn sidecar_rows(store: &Store, limit: usize) -> Vec<(i64, String)> {
+    let rows: Vec<(i64, String)> = store.read(|conn| -> Result<Vec<(i64, String)>> {
+        let mut st = conn.prepare("SELECT id, path FROM photos WHERE xmp_imported=0 LIMIT ?1")?;
+        let it = st.query_map([limit.min(1_000_000_000) as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        Ok(it.filter_map(|r| r.ok()).collect())
+    }).unwrap_or_default();
+    let mut dirs: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
+    for (_, path) in &rows {
+        if let Some(d) = std::path::Path::new(path).parent() {
+            dirs.insert(d.to_path_buf());
+        }
+    }
+    // 目录 → 有没有 .xmp:一次枚举判完,不对每个文件单独试错 open。
+    let mut has_xmp: std::collections::HashMap<std::path::PathBuf, bool> =
+        std::collections::HashMap::with_capacity(dirs.len());
+    for d in &dirs {
+        let hit = std::fs::read_dir(d)
+            .map(|rd| {
+                rd.flatten().any(|e| {
+                    e.path()
+                        .extension()
+                        .map(|x| x.eq_ignore_ascii_case("xmp"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        has_xmp.insert(d.clone(), hit);
+    }
+    rows.into_iter()
+        .filter(|(_, path)| {
+            std::path::Path::new(path)
+                .parent()
+                .map(|d| has_xmp.get(d).copied().unwrap_or(false))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// 一批 id 一次性标成已导入(单事务)。
+fn mark_xmp_done(store: &Store, ids: &mut Vec<i64>) {
+    if ids.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(ids);
+    let _ = store.write(move |conn| -> Result<()> {
+        let mut st = conn.prepare_cached("UPDATE photos SET xmp_imported=1 WHERE id=?1")?;
+        for id in &batch {
+            st.execute(rusqlite::params![id])?;
+        }
+        Ok(())
+    });
 }
 
 /// 近似重复分组:dHash Hamming 距离 ≤ max_dist 的照片并为一组(并查集)。
@@ -1361,26 +1422,40 @@ mod tests {
         let (s3, t3) = import_xmp_batch(&store, 100).unwrap();
         assert_eq!((s3, t3), (1, 1));
 
-        // 4. 无 sidecar 的照片:直接标记,不报错
+        // 4. 同目录里没有 sidecar 的行:不进队列,`xmp_imported` 原样留着 ——
+        //    以后往这个目录补一个 .xmp 还能正常导入(不会被提前标掉)。
+        let dir2 = dir.join("noside");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let p2 = dir2.join("b.jpg");
+        std::fs::write(&p2, b"x").unwrap();
+        let id2 = one_photo(&store);
         store
             .test_conn()
             .execute(
-                "INSERT INTO photos(path,parent,mtime,size) VALUES(?1,'.',0,0)",
-                rusqlite::params![dir.join("b.jpg").to_string_lossy()],
+                "UPDATE photos SET path=?1 WHERE id=?2",
+                rusqlite::params![p2.to_string_lossy(), id2],
             )
             .unwrap();
         let (s4, t4) = import_xmp_batch(&store, 100).unwrap();
         assert_eq!((s4, t4), (0, 0));
-        let left: i64 = store
+        assert_eq!(
+            one_flag(&store, id2),
+            0,
+            "目录里没有 sidecar 时不该把行标成已导入"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 取某行的 `xmp_imported` 标记。
+    fn one_flag(store: &Store, id: i64) -> i64 {
+        store
             .test_conn()
             .query_row(
-                "SELECT COUNT(*) FROM photos WHERE xmp_imported=0",
-                [],
+                "SELECT xmp_imported FROM photos WHERE id=?1",
+                rusqlite::params![id],
                 |r| r.get(0),
             )
-            .unwrap();
-        assert_eq!(left, 0, "批量后应全部标记已导入");
-        let _ = std::fs::remove_dir_all(&dir);
+            .unwrap()
     }
 
     /// 近似重复分组 — hamming ≤ 阈值并簇;阈值越小组越拆得细。

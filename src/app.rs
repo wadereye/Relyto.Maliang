@@ -17054,9 +17054,16 @@ impl eframe::App for App {
                         let frac = ctrl.fraction();
                         let verb = self.scan_verb;
                         ui.separator();
-                        let pct = (frac * 100.0).round() as i32;
-                        ui.label(t_with("正在{verb}… {pct}%", &[("verb", verb.to_string()), ("pct", pct.to_string())]))
-                            .on_hover_text(t_with("{done}/{total} 张已完成", &[("done", done.to_string()), ("total", total.to_string())]));
+                        let visited = ctrl.visited();
+                        if total == 0 {
+                            // 目录枚举阶段:总数未知,只报已看过多少条。
+                            ui.label(t_with("正在{verb}… 已发现 {visited}", &[("verb", verb.to_string()), ("visited", visited.to_string())]))
+                                .on_hover_text(t_with("正在枚举目录,{p1} 张候选", &[("p1", visited.to_string())]));
+                        } else {
+                            let pct = (frac * 100.0).round() as i32;
+                            ui.label(t_with("正在{verb}… {pct}%", &[("verb", verb.to_string()), ("pct", pct.to_string())]))
+                                .on_hover_text(t_with("{done}/{total} 张已完成", &[("done", done.to_string()), ("total", total.to_string())]));
+                        }
                         ui.add(egui::ProgressBar::new(frac).desired_width(140.0));
                         if ui.button(t_with("取消{verb}", &[("verb", verb.to_string())])).clicked() {
                             ctrl.cancel();
