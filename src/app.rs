@@ -418,6 +418,8 @@ fn update_service_text() -> &'static str {
 #[cfg(feature = "ai")]
 enum FaceScan {
     Progress(usize, usize),
+    /// 批次阶段:(已完成批, 估共几批, 是否最后一批)。
+    Stage(usize, usize, bool),
     Done(Result<(usize, usize), String>),
 }
 
@@ -1009,6 +1011,10 @@ pub struct App {
     /// 人脸扫描全库进度(累计已处理张数, 开扫时待分析总数)。
     #[cfg(feature = "ai")]
     face_prog: (usize, usize),
+    /// 人脸扫描的批次阶段:(已完成批, 估共几批, 是否最后一批)。
+    /// 聚类只在收尾跑一次,中途靠这个分母让进度条继续走。
+    #[cfg(feature = "ai")]
+    face_stage: (usize, usize, bool),
     /// 人脸扫描范围单选态(true=只常用目录),重建窗用,确认后落库记住。
     #[cfg(feature = "ai")]
     face_scope_common: bool,
@@ -3422,6 +3428,8 @@ impl App {
             face_cancel: None,
             #[cfg(feature = "ai")]
             face_prog: (0, 0),
+            #[cfg(feature = "ai")]
+            face_stage: (0, 0, false),
             #[cfg(feature = "ai")]
             face_scope_common,
             #[cfg(feature = "ai")]
@@ -6829,6 +6837,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.face_rx = Some(rx);
         self.face_prog = (0, 0);
+        self.face_stage = (0, 0, false);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.face_cancel = Some(cancel.clone());
         let remaining = crate::faces::remaining_count(&store);
@@ -6840,9 +6849,17 @@ impl App {
             crate::win::set_current_thread_priority(crate::win::Priority::BelowNormal);
             // 连续扫描直到队列空:此前单批 200 张,无人脸照片永远卡住队列,
             // 覆盖整个库要点几百次;face_done 标记修复后一次即可扫完,可取消。
-            let res = crate::faces::scan_all(&store, 200, &cancel, &|done, total| {
-                let _ = tx.send(FaceScan::Progress(done, total));
-            })
+            let res = crate::faces::scan_all(
+                &store,
+                200,
+                &cancel,
+                &|done, total| {
+                    let _ = tx.send(FaceScan::Progress(done, total));
+                },
+                &|done_batches, all_batches, last| {
+                    let _ = tx.send(FaceScan::Stage(done_batches, all_batches, last));
+                },
+            )
             .map_err(|e| e.to_string());
             let _ = tx.send(FaceScan::Done(res));
         });
@@ -15949,6 +15966,12 @@ impl eframe::App for App {
                             &[("remaining", total.saturating_sub(done).to_string())],
                         );
                     }
+                    FaceScan::Stage(done_batches, all_batches, last) => {
+                        self.face_stage = (done_batches, all_batches, last);
+                        if last {
+                            self.status = t_with("人脸扫描完,正在归并人物簇…", &[]);
+                        }
+                    }
                     FaceScan::Done(res) => finished = Some(res),
                 }
             }
@@ -15956,6 +15979,7 @@ impl eframe::App for App {
                 self.face_rx = None;
                 self.face_cancel = None;
                 self.face_prog = (0, 0);
+                self.face_stage = (0, 0, false);
                 match res {
                     Ok((np, nf)) => {
                         self.status = t_with(
@@ -17071,10 +17095,18 @@ impl eframe::App for App {
                         }
                     }
                     // 人脸扫描进度(分母 = 开扫时全库待分析张数;逐张回报,不会卡在 0%)。
+                    // 最后一批跑完后进度条停在 99%,等收尾聚类做完才归满 ——
+                    // 聚类是一次全库重活,没有单独回报,留 1% 免得看着像卡死。
                     #[cfg(feature = "ai")]
                     if self.face_rx.is_some() {
                         let (d, t) = self.face_prog;
-                        let frac = if t > 0 { (d as f32 / t as f32).min(1.0) } else { 0.0 };
+                        let last = self.face_stage.2;
+                        let frac = if t > 0 {
+                            let f = d as f32 / t as f32;
+                            if last { (f * 0.99).min(0.99) } else { f.min(1.0) }
+                        } else {
+                            0.0
+                        };
                         ui.separator();
                         ui.label(t_with("正在扫描人物… {p1}%", &[("p1", ((frac * 100.0).round() as i32).to_string())]))
                             .on_hover_text(t_with("已完成 {d}/{t} 张 · 剩余 {p1} 张", &[("d", d.to_string()), ("t", t.to_string()), ("p1", t.saturating_sub(d).to_string())]));

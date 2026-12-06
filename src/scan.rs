@@ -319,6 +319,32 @@ impl Exclusions {
         self.exclude_layer_dir(dir).is_some()
     }
 
+    /// 自有数据目录的整级前缀(已剥尾分隔符、已按 LIKE 转义)。
+    ///
+    /// 目录级名单([`Exclusions::excludes_dir`])只看单级目录名,走不了 SQL;
+    /// 取行队列要在 SQL 里就把这些行排掉,否则低 id 那批被 Rust 侧滤空,
+    /// 队列不再收敛。
+    ///
+    /// 返回值直接当 `LIKE` 模式用:整级前缀本身就是一条模式 —— 尾分隔符剥掉
+    /// 之后补一个裸 `%`,于是「等于前缀」和「前缀之后紧跟分隔符」两种命中都
+    /// 罩到,同名更长的目录(`cache` vs `cached_photos`)不会误伤。转义口径同
+    /// `db::like_escape`,分隔符按路径自己的写法挑(POSIX 用 `/`)。
+    pub fn own_prefix_globs(&self) -> Vec<String> {
+        self.own_prefixes
+            .iter()
+            .map(|p| {
+                let raw = crate::db::norm_dir(&p.to_string_lossy());
+                let base = raw.trim_end_matches(['\\', '/']);
+                let sep = if raw.contains('/') && !raw.contains('\\') {
+                    "/"
+                } else {
+                    "\\\\"
+                };
+                format!("{}{}%", like_escape(base), sep)
+            })
+            .collect()
+    }
+
     /// 目录路径命中的排除**层**;`None` = 不命中任何规则。
     ///
     /// 硬层优先返回(它是「谁都不能放行、也不进库」的那一档),否则取软层命中。
@@ -349,6 +375,18 @@ impl Exclusions {
         }
         soft
     }
+}
+
+/// 取行队列在 SQL 里排掉自有目录用的 LIKE 前缀集合(整级前缀 + 裸 `%`)。
+pub fn exclusion_like_prefixes(store: &crate::db::Store) -> Vec<String> {
+    Exclusions::from_store(store).own_prefix_globs()
+}
+
+/// LIKE 模式里的转义(`\` `%` `_`),与 `db::like_escape` 同口径。
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// 路径比较用的键:ASCII 大写归一 + 剥尾分隔符。

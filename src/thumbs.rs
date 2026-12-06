@@ -809,6 +809,8 @@ pub fn spawn_worker(
         // 云占位会话级跳过账:5 分钟后重查一次(用户可能已钉住/下载)。
         let mut cloud_skip: std::collections::HashSet<i64> = std::collections::HashSet::new();
         let mut skip_born = std::time::Instant::now();
+        // 连续「整批都是云占位」的轮数:每攒满一批就让一步,别贴着内核空转。
+        let mut cloud_rounds = 0u32;
         while !stop2.load(Ordering::Relaxed) {
             let cur = tier2.load(Ordering::Relaxed);
             let t = Tier::from_u8(cur).unwrap_or(Tier::Normal);
@@ -821,6 +823,7 @@ pub fn spawn_worker(
             if skip_born.elapsed() > Duration::from_secs(300) {
                 cloud_skip.clear();
                 skip_born = std::time::Instant::now();
+                cloud_rounds = 0;
             }
             let vis: Vec<String> = visible2.lock().unwrap().clone();
             let skip: Vec<i64> = cloud_skip.iter().copied().collect();
@@ -829,6 +832,7 @@ pub fn spawn_worker(
             cloud_skip.extend(out.cloud_skipped);
             let ids = out.ok;
             if !ids.is_empty() {
+                cloud_rounds = 0;
                 active2.store(true, Ordering::Relaxed);
                 let _ = tx.send(ids);
                 ctx2.request_repaint();
@@ -839,6 +843,7 @@ pub fn spawn_worker(
                 let idle = backfill_idle(&store, &skip, IDLE_BATCH).unwrap_or_default();
                 cloud_skip.extend(idle.cloud_skipped);
                 if !idle.ok.is_empty() {
+                    cloud_rounds = 0;
                     active2.store(true, Ordering::Relaxed);
                     let _ = tx.send(idle.ok);
                     ctx2.request_repaint();
@@ -846,8 +851,13 @@ pub fn spawn_worker(
                     continue;
                 }
             }
-            // 本批全是云占位:立刻取下一批(跳过账已记),不空睡 2 秒。
+            // 本批全是云占位:跳过账已记,继续取下一批;但连着空转多轮就让一步,
+            // 不然一批几十次「查库 → 全云占位 → 再查」会把一个核吃满。
             if had_cloud {
+                cloud_rounds += 1;
+                if cloud_rounds % 8 == 0 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 continue;
             }
             active2.store(false, Ordering::Relaxed);

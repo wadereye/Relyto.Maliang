@@ -1820,12 +1820,10 @@ fn collect_close_op(e: &crate::mft::UsnEntry<'_>, ops: &mut Vec<DeltaOp>) {
 #[derive(Debug)]
 pub enum JournalStep {
     /// 读到一批 CLOSE 终态记录,`next_usn` 是新的 checkpoint。
-    /// `raw` 是本批原始记录摘要(reason, 名字)最多 12 条,诊断用。
     Delta {
         ops: Vec<DeltaOp>,
         next_usn: i64,
         records: u64,
-        raw: Vec<(u32, String)>,
     },
     /// journal 已失效(条目被回收 / 日志被重建)→ 必须全卷重建。
     RebuildNeeded,
@@ -1834,21 +1832,10 @@ pub enum JournalStep {
     Unavailable(String),
 }
 
-/// 阻塞读一轮 USN 日志,只收集 CLOSE 终态,不动索引。
-///
-/// `read_journal` 带 `ReturnOnlyOnClose`:日志里没有新记录时这次 IOCTL
-/// **在内核里挂住**,所以它本身就是常驻线程的主体 —— 醒来即有活干,
-/// 不轮询、不烧 CPU(现码把 Timeout/BytesToWaitFor 都留 0,是轮询语义)。
-///
-/// 服务侧的用法:`poll_journal`(可能阻塞几十分钟)→ 拿锁 → `apply_delta`
-/// → 放锁 → L2 落库。读的那段绝不能持锁,否则 UI 的快查会被冻住。
+/// 读一轮 USN 增量并归类;IOCTL 立即返回,空闲让步由调用方负责,读时不持锁。
 pub fn poll_journal(letter: char, journal_id: u64, start_usn: i64) -> JournalStep {
     let mut ops: Vec<DeltaOp> = Vec::new();
-    let mut raw: Vec<(u32, String)> = Vec::new();
     match crate::mft::read_journal(letter, journal_id, start_usn, |e| {
-        if raw.len() < 12 {
-            raw.push((e.reason, String::from_utf16_lossy(e.name)));
-        }
         collect_close_op(e, &mut ops);
         true
     }) {
@@ -1856,7 +1843,6 @@ pub fn poll_journal(letter: char, journal_id: u64, start_usn: i64) -> JournalSte
             ops,
             next_usn: st.next_usn,
             records: st.records,
-            raw,
         },
         Err(e) => {
             if e.downcast_ref::<crate::mft::JournalInvalidated>().is_some() {

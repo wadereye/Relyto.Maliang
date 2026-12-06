@@ -485,6 +485,7 @@ pub fn read_journal(
                 // 只收 CLOSE 终态:同一文件的多次变更合并为一条,语义最省心。
                 ReturnOnlyOnClose: 1,
                 Timeout: 0,
+                // BytesToWaitFor=0 时内核不挂起,空闲让步由调用方负责。
                 BytesToWaitFor: 0,
                 UsnJournalID: journal_id,
             };

@@ -315,6 +315,7 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("人脸扫描失败: {e}", "Face scan failed: {e}"),
 ("人脸扫描完成:{np} 张照片,检出 {nf} 张人脸", "Face scan done: {np} photos, {nf} faces detected"),
 ("人脸扫描进行中…", "Face scan in progress…"),
+("人脸扫描完,正在归并人物簇…", "Face scan done, merging people clusters…"),
 ("人脸数据需要更新", "Face data needs updating"),
 ("人脸框明细(按质量降序;质量低的可整簇忽略):", "Face boxes (by quality desc; low-quality ones can be ignored cluster-wide):"),
 ("人脸模型下载失败:{e}", "Face model download failed: {e}"),

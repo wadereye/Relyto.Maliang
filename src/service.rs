@@ -6,15 +6,14 @@
 //! 逐目录扫描照旧能用,只是没有全盘快查,界面明示这一点。
 //!
 //! 线程模型(「每卷一个常驻线程」):
-//! - **保鲜线程 × 卷数**:阻塞在 `FSCTL_READ_USN_JOURNAL`(`ReturnOnlyOnClose`)
-//!   上,醒来才有活干。读日志的那段**不持锁**,拿到 ops 之后才短暂持锁并入;
+//! - **保鲜线程 × 卷数**:`FSCTL_READ_USN_JOURNAL` 在 `BytesToWaitFor=0` 时立即返回,
+//!   空闲轮次 sleep 让步。读日志那段**不持锁**,拿到 ops 之后才短暂持锁并入;
 //! - **建库/追赶线程 × 1**:全量重建与 L2 追赶都是分钟级重活,串行跑,
 //!   免得两卷同时建库把磁盘打满;
 //! - **落盘线程 × 1**:脏了才写,最快 [`SAVE_INTERVAL`] 一次;
 //! - **管道线程 × 1 + 每连接一个**。
 //!
-//! 停止语义:保鲜线程可能正阻塞在内核的 IOCTL 里,这个等待**取消不了**。
-//! 所以关停时先存盘、报 STOPPED,再 `exit` —— 让 SCM 等到超时不如自己收尾。
+//! 停止语义:保鲜线程只在短 IOCTL 与让步 sleep 中,置停止位后最多半个让步周期退出。
 
 use crate::ipc::{self, Child, Cursor, Hit, Query, Resp, StatInfo, StatusInfo, VolStatus};
 use crate::mft::{self, JournalState, Support};
@@ -47,6 +46,16 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(300);
 /// 卷问不出来时的退避下/上限(拔盘、日志被关、权限被撤)。
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
+/// 有增量轮次的喘息:别让高频写入灌满 L2。
+const FRESH_ACTIVE_SLEEP: Duration = Duration::from_millis(50);
+/// 空闲轮次的让步:IOCTL 不挂起时,没这一步就是每秒上千次空转。
+const FRESH_IDLE_SLEEP: Duration = Duration::from_millis(500);
+/// 保鲜日志节奏:只打存活与 checkpoint,明细不落盘。
+const FRESH_DIAG_EVERY: Duration = Duration::from_secs(60);
+/// 卷探测缓存时长:期内复用,免每轮每卷开一次句柄。
+const PROBE_TTL: Duration = Duration::from_secs(5);
+/// 后台线程栈:默认 2 MiB 在深调用栈上溢出(0xc0000409)。
+const WORKER_STACK: usize = 16 * 1024 * 1024;
 /// 建库进度日志间隔(每秒一条太吵,日志要能留几天)。
 const BUILD_LOG_EVERY: Duration = Duration::from_secs(5);
 
@@ -130,10 +139,19 @@ impl Log {
     }
 }
 
+/// 卷探测缓存:保鲜线程共享一次探测结果,TTL 内不重复开全部卷的句柄。
+#[derive(Default)]
+struct ProbeCache {
+    at: Option<Instant>,
+    vols: Vec<mft::VolumeProbe>,
+}
+
 /// 索引引擎:服务侧的全部状态与动作。
 pub struct Engine {
     state: Mutex<State>,
     cv: Condvar,
+    /// 卷探测结果缓存(每卷保鲜线程共用)。
+    probes: Mutex<ProbeCache>,
     /// L2 写入口。打不开库时只维护 L1(服务不能因为库被占就整体罢工)。
     store: Option<Arc<crate::db::Store>>,
     /// 建库取消位:关停时置起,`build_volume` 在下一个检查点退出。
@@ -157,6 +175,7 @@ impl Engine {
         let e = Arc::new(Engine {
             state: Mutex::new(State::default()),
             cv: Condvar::new(),
+            probes: Mutex::new(ProbeCache::default()),
             store: match crate::db::Store::open() {
                 Ok(s) => Some(s),
                 Err(err) => {
@@ -200,6 +219,23 @@ impl Engine {
     /// 取锁(容忍中毒:某个线程 panic 过不该让整个服务失能)。
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 取本卷探测结果:TTL 内复用,过期才重新探测全部卷。
+    fn probe_cached(&self, letter: char) -> Option<mft::VolumeProbe> {
+        let mut c = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = c.at.map(|t| t.elapsed() >= PROBE_TTL).unwrap_or(true);
+        if stale {
+            c.vols = mft::probe();
+            c.at = Some(Instant::now());
+        }
+        c.vols.iter().find(|p| p.letter == letter).cloned()
+    }
+
+    /// 日志失效/卷不可用时立刻重探,不沿用缓存里的 journal id。
+    fn invalidate_probe(&self) {
+        let mut c = self.probes.lock().unwrap_or_else(|e| e.into_inner());
+        c.at = None;
     }
 
     /// 启动时的状态装配:落盘索引 + 卷探测结果合成一份内存状态,
@@ -331,6 +367,7 @@ impl Engine {
     fn spawn_workers(self: &Arc<Self>) {
         std::thread::Builder::new()
             .name("idx-work".into())
+            .stack_size(WORKER_STACK)
             .spawn({
                 let e = self.clone();
                 move || work_loop(e)
@@ -338,6 +375,7 @@ impl Engine {
             .ok();
         std::thread::Builder::new()
             .name("idx-save".into())
+            .stack_size(WORKER_STACK)
             .spawn({
                 let e = self.clone();
                 move || save_loop(e)
@@ -345,6 +383,7 @@ impl Engine {
             .ok();
         std::thread::Builder::new()
             .name("idx-ipc".into())
+            .stack_size(WORKER_STACK)
             .spawn({
                 let e = self.clone();
                 move || ipc_loop(e)
@@ -362,6 +401,7 @@ impl Engine {
         }
         std::thread::Builder::new()
             .name(format!("idx-usn-{letter}"))
+            .stack_size(WORKER_STACK)
             .spawn({
                 let e = self.clone();
                 move || fresh_loop(e, letter)
@@ -688,12 +728,11 @@ fn work_loop(e: Arc<Engine>) {
     }
 }
 
-/// 每卷一个保鲜线程。主体是阻塞的 IOCTL:没有变更就不醒。
+/// 每卷一个保鲜线程。IOCTL 立即返回,空闲轮次必须让步。
 fn fresh_loop(e: Arc<Engine>, letter: char) {
     e.log.line(&format!("[{letter}:] 保鲜线程启动"));
     let mut backoff = BACKOFF_MIN;
-    // 诊断节奏:10s 一拍,把线程还活着、checkpoint 到哪了写进日志。
-    // (只在空闲轮次打;有增量的轮次本来就有 增量 行。)
+    // 只打存活与 checkpoint,明细不落盘。
     let mut rounds = 0u64;
     let mut last_diag = Instant::now();
     struct RoundDiag {
@@ -707,8 +746,8 @@ fn fresh_loop(e: Arc<Engine>, letter: char) {
         next: 0,
     };
     while !e.stop.load(Ordering::SeqCst) {
-        // 每轮重新问一次 journal:日志可能被重建(id 变了),也可能被关掉。
-        let probe = mft::probe().into_iter().find(|p| p.letter == letter);
+        // 探测结果按卷缓存;日志重建/卷不可用时由失效路径立刻重探。
+        let probe = e.probe_cached(letter);
         let (j, why) = match probe.as_ref() {
             Some(p) if p.support == Support::Usn => match p.journal {
                 Some(j) => (Some(j), String::new()),
@@ -721,6 +760,7 @@ fn fresh_loop(e: Arc<Engine>, letter: char) {
             e.set_meta(letter, |m| m.why = why.clone());
             e.log.line(&format!("[{letter}:] 保鲜暂停:{why}"));
             // 卷没了/日志关了:退避重试,不要空转。
+            e.invalidate_probe();
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(BACKOFF_MAX);
             continue;
@@ -734,11 +774,15 @@ fn fresh_loop(e: Arc<Engine>, letter: char) {
                 .unwrap_or(j.next_usn)
         };
         rounds += 1;
-        if last_diag.elapsed() >= Duration::from_secs(10) {
+        if last_diag.elapsed() >= FRESH_DIAG_EVERY {
             last_diag = Instant::now();
             e.log.line(&format!(
-                "[{letter}:] 保鲜诊断:checkpoint={start:#x} jid={:x} 近10s轮询 {rounds} 次(末轮 records={lr} ops={lo} next_usn={ln:#x})",
-                j.journal_id, lr = last_round.records, lo = last_round.ops, ln = last_round.next
+                "[{letter}:] 保鲜诊断:checkpoint={start:#x} jid={:x} 近{every}s轮询 {rounds} 次(末轮 records={lr} ops={lo} next_usn={ln:#x})",
+                j.journal_id,
+                every = FRESH_DIAG_EVERY.as_secs(),
+                lr = last_round.records,
+                lo = last_round.ops,
+                ln = last_round.next
             ));
             rounds = 0;
         }
@@ -747,43 +791,27 @@ fn fresh_loop(e: Arc<Engine>, letter: char) {
                 ops,
                 next_usn,
                 records,
-                raw,
+                ..
             } => {
                 last_round = RoundDiag {
                     records,
                     ops: ops.len(),
                     next: next_usn,
                 };
-                // 诊断(临时):把有记录的轮次摊开,验证内核到底回了什么、
-                // collect_close_op 收了什么。收口前整段摘除。
-                if records > 0 {
-                    let det: Vec<String> = ops
-                        .iter()
-                        .take(8)
-                        .map(|op| match op {
-                            nameidx::DeltaOp::Upsert(u) => format!("up:{}", u.name),
-                            nameidx::DeltaOp::Delete(f) => format!("del:{f:x}"),
-                        })
-                        .collect();
-                    let raws: Vec<String> = raw
-                        .iter()
-                        .take(8)
-                        .map(|(r, n)| format!("{r:#x}/{n}"))
-                        .collect();
-                    e.log.line(&format!(
-                        "[{letter}:] 诊断:records={records} ops={} 明细[{}] 原始[{}]",
-                        ops.len(),
-                        det.join(" "),
-                        raws.join(" ")
-                    ));
-                }
                 e.apply_step(letter, j.journal_id, j.first_usn, ops, next_usn, records);
+                // BytesToWaitFor=0 时内核不挂起:空闲轮次必须 sleep。
+                std::thread::sleep(if records == 0 {
+                    FRESH_IDLE_SLEEP
+                } else {
+                    FRESH_ACTIVE_SLEEP
+                });
             }
             nameidx::JournalStep::RebuildNeeded => {
                 e.log.line(&format!(
                     "[{letter}:] 日志游标已失效(条目被回收),转全量重建"
                 ));
                 e.request_rebuild(&[letter]);
+                e.invalidate_probe();
                 // 重建期间不要再抢日志:等建库线程把 checkpoint 换掉。
                 std::thread::sleep(BACKOFF_MAX.min(Duration::from_secs(30)));
             }
@@ -791,6 +819,7 @@ fn fresh_loop(e: Arc<Engine>, letter: char) {
                 e.set_meta(letter, |m| m.why = why.clone());
                 e.log
                     .line(&format!("[{letter}:] 保鲜失败:{why}({backoff:?} 后重试)"));
+                e.invalidate_probe();
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }
@@ -1312,6 +1341,7 @@ mod tests {
                 fresh: HashSet::new(),
             }),
             cv: Condvar::new(),
+            probes: Mutex::new(ProbeCache::default()),
             store: None,
             ctrl: crate::scan::ScanControl::new(),
             stop: AtomicBool::new(false),

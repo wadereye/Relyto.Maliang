@@ -2173,19 +2173,37 @@ fn map_unorient(x: f32, y: f32, w: f32, h: f32, orient: u32) -> (f32, f32) {
 }
 
 /// 后台扫描一批未分析照片:逐张回报进度,失败单独记录并重试。
+///
+/// 不在这批里做聚类 —— 每批都全量重算一次是 O(簇数²) 的重活,批批都跑
+/// 会把 CPU 吃满、进度条长时间不动。聚类统一由 [`scan_all`] 在收尾做一次。
 pub fn scan_batch(
     store: &Store,
     cap: usize,
     on_progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<(usize, usize)> {
     let _guard = face_task_guard()?;
-    scan_batch_inner(store, cap, None, on_progress)
+    let batches = batch_estimate(store, cap);
+    scan_batch_inner(store, cap, None, batches, 0, &|_, _, _| {}, on_progress)
 }
 
+/// 待办批数的估算(只作进度条分母):开扫时的待办总数除以批大小。
+fn batch_estimate(store: &Store, cap: usize) -> usize {
+    if cap == 0 {
+        return 1;
+    }
+    remaining_count(store).div_ceil(cap).max(1)
+}
+
+/// 逐张回报进度。`on_stage` 回报「已跑完几批 / 估共几批 / 本批是否收尾」——
+/// 聚类挪到收尾之后中间批次不再有任何输出,没有这个分母进度条会长时间不动。
+#[allow(clippy::too_many_arguments)]
 fn scan_batch_inner(
     store: &Store,
     cap: usize,
     cancel: Option<&AtomicBool>,
+    batches: usize,
+    base_done: usize,
+    on_stage: &(dyn Fn(usize, usize, bool) + Send + Sync),
     on_progress: &(dyn Fn(usize, usize) + Send + Sync),
 ) -> Result<(usize, usize)> {
     let sig = effective_sig(store);
@@ -2222,7 +2240,7 @@ fn scan_batch_inner(
                 conn.execute("DELETE FROM face_scan WHERE photo_id=?1", params![pid])?;
                 Ok(())
             })?;
-            on_progress(step, total);
+            on_progress(base_done + step, total);
             continue;
         };
         mark_running(store, pid, &sig)?;
@@ -2233,7 +2251,7 @@ fn scan_batch_inner(
             Ok(i) => i,
             Err(e) => {
                 mark_failed(store, pid, &sig, &format!("解码失败: {e}"))?;
-                on_progress(step, total);
+                on_progress(base_done + step, total);
                 continue;
             }
         };
@@ -2250,7 +2268,7 @@ fn scan_batch_inner(
             Err(e) => {
                 mark_failed(store, pid, &sig, &format!("推理失败: {e}"))?;
                 analyze_failures += 1;
-                on_progress(step, total);
+                on_progress(base_done + step, total);
                 if analyze_failures >= MAX_ANALYZE_FAILURES {
                     bail!("人脸推理连续失败,已停止: {e}");
                 }
@@ -2295,49 +2313,69 @@ fn scan_batch_inner(
             if algo_tag(store) != sig {
                 bail!("人脸方案已切换,本次扫描停止");
             }
-            on_progress(step, total);
+            on_progress(base_done + step, total);
             continue;
         }
         face_count += recs.len();
         photo_count += 1;
-        on_progress(step, total);
+        on_progress(base_done + step, total);
     }
-    let thr = cluster_thr(store);
-    assign_clusters(store, thr)?;
-    merge_similar_clusters(store, thr)?;
+    // 本批跑完就报一次阶段:聚类已挪到 `scan_all` 收尾,中间批次只剩这个输出。
+    on_stage(
+        (base_done + total).div_ceil(cap.max(1)).min(batches),
+        batches,
+        total < cap,
+    );
     Ok((photo_count, face_count))
 }
 
 /// 连续扫描直到队列空;进度按全库口径回报(累计已处理, 开扫时待处理总数),可取消。
+///
+/// 聚类只在收尾做一次(见下),中途不重算 —— 每批全量聚类是 O(簇数²) 的重活,
+/// 几十万张脸的库会把 CPU 吃满,进度条整段冻结。
 pub fn scan_all(
     store: &Store,
     cap: usize,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: &(dyn Fn(usize, usize) + Send + Sync),
+    on_stage: &(dyn Fn(usize, usize, bool) + Send + Sync),
 ) -> Result<(usize, usize)> {
     let _guard = face_task_guard()?;
     let total = remaining_count(store);
+    let batches = batch_estimate(store, cap);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let (mut photo_total, mut face_total) = (0usize, 0usize);
+    let mut ran_any = false;
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let before = done.load(Ordering::Relaxed);
-        let (p, f) = scan_batch_inner(store, cap, Some(cancel), &|step, _| {
-            let d = before + step;
-            done.store(d, Ordering::Relaxed);
-            on_progress(d, total);
-        })?;
+        let (p, f) = scan_batch_inner(
+            store,
+            cap,
+            Some(cancel),
+            batches,
+            before,
+            &|done_batches, all_batches, last| {
+                on_stage(done_batches, all_batches, last);
+            },
+            &|d, _| {
+                done.store(d, Ordering::Relaxed);
+                on_progress(d, total);
+            },
+        )?;
         photo_total += p;
         face_total += f;
         // 本批一张都没走 = 队列空;整批失败也要继续,不能按成功数判停。
         if done.load(Ordering::Relaxed) == before {
             break;
         }
+        ran_any = true;
     }
     // 收尾补一次全量重聚类:增量聚类会留下未归簇的脸,批处理能收齐。
-    if !cancel.load(Ordering::Relaxed) {
+    // 中途不再逐批聚类 —— 理由见 [`scan_batch`] 的注释。
+    if !cancel.load(Ordering::Relaxed) && ran_any {
         recluster_locked(store, cluster_thr(store))?;
     }
     if photo_total > 0 {
@@ -3337,8 +3375,7 @@ mod tests {
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let (p, f) = scan_all(&store, 200, &cancel, &|_, _| {
             calls.fetch_add(1, Ordering::Relaxed);
-        })
-        .unwrap();
+        }, &|_, _, _| {}).unwrap();
         assert_eq!((p, f), (0, 0));
         assert_eq!(calls.load(Ordering::Relaxed), 0, "空队列不应回报进度");
         assert_eq!(remaining_count(&store), 0);
@@ -3395,7 +3432,8 @@ mod tests {
         assert_eq!(total0, paths.len());
         // 开扫即取消:不动队列,不加载模型。
         let cancel = AtomicBool::new(true);
-        let (p0, f0) = scan_all(&store, 2, &cancel, &|_, _| {}).unwrap();
+        let (p0, f0) =
+            scan_all(&store, 2, &cancel, &|_, _| {}, &|_, _, _| {}).unwrap();
         assert_eq!((p0, f0), (0, 0));
         assert_eq!(remaining_count(&store), total0, "取消不应消耗待办");
         // cap=2 < 3 张:强制跨批,验证 done 是全局累计而非每批重置。
@@ -3403,7 +3441,7 @@ mod tests {
         let seen = Mutex::new(Vec::<(usize, usize)>::new());
         let (p, f) = scan_all(&store, 2, &cancel, &|d, t| {
             seen.lock().unwrap().push((d, t));
-        })
+        }, &|_, _, _| {})
         .unwrap();
         let log = seen.lock().unwrap();
         assert!(!log.is_empty(), "应有进度回调");

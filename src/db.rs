@@ -135,7 +135,7 @@ ModelURL=http://47.109.200.26/maliang/models/
 ";
 
 /// 默认数据目录(marker 文件所在;env/marker 都不生效时它就是数据目录)。
-fn default_data_dir() -> PathBuf {
+pub fn default_data_dir() -> PathBuf {
     let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("Relyto").join("Maliang")
 }
@@ -184,7 +184,7 @@ fn machine_marker_text() -> Option<String> {
 /// `PROGRAMDATA` 是系统级环境变量,服务和任何账号读到的都是同一个
 /// `C:\ProgramData`。
 #[cfg(windows)]
-fn machine_default_dir() -> PathBuf {
+pub fn machine_default_dir() -> PathBuf {
     let base = std::env::var_os("PROGRAMDATA")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -194,7 +194,7 @@ fn machine_default_dir() -> PathBuf {
 
 /// 非 Windows 没有服务形态,机器级只是给用户级兜个底。
 #[cfg(not(windows))]
-fn machine_default_dir() -> PathBuf {
+pub fn machine_default_dir() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     base.join("Relyto").join("Maliang")
 }
@@ -645,23 +645,48 @@ pub fn cache_dir() -> PathBuf {
 /// 服务(LocalSystem 读不到用户级配置,只能读到机器级)。两种形态各自
 /// 解析出的落点、机器级默认落点、以及历史的系统缓存落点都要排除,
 /// 少一条服务就会把自家缩略图当照片收进库。
+///
+/// 只排**真正的缓存目录**:数据目录本身被搬到了别的盘时,它底下放的可能是
+/// 用户的照片库,把整个数据目录(甚至盘根)当排除前缀就会漏掉整批照片。
+/// 所以候选数据目录先经 [`relocated_data_dir`] 换算,换算不出来的
+/// (仍落在默认位置)才直接用数据目录。
+///
+/// `MALIANG_DATA_DIR` 只在测试里参与:测试把数据目录指到临时目录,那条路径
+/// 同样可能落在照片盘上,得一并排掉;真实进程没有这个开关,不能让它决定
+/// 排除表 —— 否则外部随手设一个变量就能改变取行口径。
 pub fn own_cache_dirs() -> Vec<PathBuf> {
     let sys = system_cache_dir();
     let dflt = default_data_dir();
+    let mut out = own_cache_dirs_inner(&sys, &dflt);
+    #[cfg(test)]
+    if let Some(v) = std::env::var_os("MALIANG_DATA_DIR") {
+        let p = PathBuf::from(v);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn own_cache_dirs_inner(sys: &Path, dflt: &Path) -> Vec<PathBuf> {
+    let (sys, dflt) = (sys.to_path_buf(), dflt.to_path_buf());
     // 另一进程形态(UI ↔ 服务)看到的生效目录可能不同:用户级标记只有
     // 登录用户读得到。两个落点都列进排除表,免得自家缩略图被当照片收进库。
     let other = resolve_data_dir(marker_data_dir(), machine_marker_dir(), !service_mode());
-    let cands = [
-        cache_dir_loc(),
-        cache_root_for_data_dir(&other, &dflt, &sys),
-        cache_root_for_data_dir(&machine_default_dir(), &dflt, &sys),
-        sys,
-    ];
-    let mut out: Vec<PathBuf> = Vec::with_capacity(cands.len());
-    for p in cands {
+    // 候选按「数据目录」给,统一在循环里换算成缓存落点。
+    let data_dirs = [data_dir_loc(), other.clone(), machine_default_dir()];
+    let mut out: Vec<PathBuf> = Vec::with_capacity(data_dirs.len() + 1);
+    for d in &data_dirs {
+        let p = match relocated_data_dir(d, &dflt) {
+            Some(r) => r.join(CACHE_SUBDIR),
+            None => d.clone(),
+        };
         if !out.iter().any(|q| q == &p) {
             out.push(p);
         }
+    }
+    if !out.contains(&sys) {
+        out.push(sys);
     }
     out
 }
@@ -1039,7 +1064,11 @@ CREATE INDEX IF NOT EXISTS idx_dir_intent_state ON dir_intent(state, needs_refre
 -- 坏媒体台账:解码反复失败的条目在此立案,不再每轮重试同一张坏图。
 -- 网格上给「隐藏此文件 / 不隐藏」两个出口(退出后删行放回)。
 CREATE TABLE IF NOT EXISTS bad_media (
-    path   TEXT PRIMARY KEY,
+    -- 路径列声明为 NOCASE:台账要跨 `photos.path` 的大小写口径匹配,
+    -- 而 `photos.path` 本身不区分大小写。老库这列是 BINARY,`from_conn`
+    -- 迁移段会重建这张表 —— 注意 `IF NOT EXISTS` 对已存在的表什么都不做,
+    -- 所以迁移不能只看「有没有旧列」,还得看列的实际 collation。
+    path   TEXT PRIMARY KEY COLLATE NOCASE,
     reason TEXT NOT NULL,
     since  INTEGER NOT NULL             -- Unix 毫秒
 );
@@ -1796,6 +1825,40 @@ impl Store {
         // 旧库相簿补人物关联列(列已存在时静默)。
         let _ = conn.execute_batch("ALTER TABLE albums ADD COLUMN person_id INTEGER;");
         let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_albums_person ON albums(person_id);");
+        // 坏文件台账:老库的 `path` 是 BINARY(区分大小写),取行 SQL 里
+        // 直接 JOIN 会漏掉大小写不同的行。重建一次换成 NOCASE 口径 ——
+        // 加列救不了主键的 collation,只能整表搬。
+        //
+        // `CREATE TABLE IF NOT EXISTS` 对已存在的表什么都不做:建表语句里的
+        // `COLLATE NOCASE` 是后加的,老库那列还是 BINARY。所以除了看旧列,
+        // 还得探一次列的实际 collation —— 否则取行 SQL 里的 `b.path = p.path`
+        // 仍按 BINARY 比,大小写不同的台账行漏不掉。
+        let path_coll: String = conn
+            .query_row(
+                "SELECT CASE WHEN EXISTS (
+                            SELECT 1 FROM pragma_table_info('bad_media')
+                            WHERE name='path_upper') THEN ''
+                        ELSE COALESCE((SELECT coll FROM pragma_table_info('bad_media')
+                            WHERE name='path'), '') END",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| "nocase".to_string());
+        if !path_coll.eq_ignore_ascii_case("nocase") {
+            let _ = conn.execute_batch(
+                "PRAGMA legacy_alter_table=ON;
+                 ALTER TABLE bad_media RENAME TO bad_media_old;
+                 CREATE TABLE bad_media (
+                     path TEXT PRIMARY KEY COLLATE NOCASE,
+                     reason TEXT NOT NULL,
+                     since INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO bad_media(path,reason,since)
+                     SELECT path, reason, since FROM bad_media_old;
+                 DROP TABLE bad_media_old;
+                 PRAGMA legacy_alter_table=OFF;",
+            );
+        }
         let _ = conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_photos_cam_id ON photos(cam_id);
              CREATE TABLE IF NOT EXISTS string_pool (
@@ -3891,6 +3954,9 @@ impl Store {
     }
 
     /// 非中档的一趟取行:缺该档记账行、不在坏文件台账、不在跳过名单。
+    ///
+    /// 台账在 SQL 里就排掉(口径同 [`Store::missing_idle`]),所以取到的行
+    /// 都是真候选;LIMIT 之外再留一点余量给「整批云占位」的会话跳过账。
     fn missing_tier_pass(
         &self,
         tier: u8,
@@ -3901,11 +3967,11 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
-        // 坏文件台账同 `missing_idle`:排除在 Rust 侧过滤。
         let mut sql = String::from(
             "SELECT p.id, p.path FROM photos p
              LEFT JOIN thumb_tiers t ON t.photo_id=p.id AND t.tier=?1
-             WHERE t.photo_id IS NULL",
+             LEFT JOIN bad_media b ON b.path = p.path
+             WHERE t.photo_id IS NULL AND b.path IS NULL",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(tier as i64)];
         let dirs: Vec<&String> = dirs
@@ -3929,10 +3995,11 @@ impl Store {
         sql.push_str(" ORDER BY ");
         sql.push_str(&priority_order);
         sql.push_str("p.id");
-        // 多取一些:坏文件台账在 Rust 侧才过滤,得留出被剔掉的余量。
-        params.push(Box::new(limit as i64 * 4));
+        // 留出余量给会话级跳过账(云占位):这些 id 已在 SQL 里排掉,但同一批
+        // 里可能有新撞上的云占位行要交给 worker 记账。
+        params.push(Box::new((limit * 2 + 16) as i64));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
-        let cand: Vec<(i64, String)> = self.read(move |conn| {
+        self.read(move |conn| {
             let mut st = match conn.prepare(&sql) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
@@ -3940,66 +4007,80 @@ impl Store {
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
             st.query_map(refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
                 .ok()
-                .map(|it| it.filter_map(|r| r.ok()).collect())
+                .map(|it| it.filter_map(|r| r.ok()).take(limit).collect())
                 .unwrap_or_default()
-        });
-        let bad: std::collections::HashSet<String> = self
-            .bad_media()
-            .into_iter()
-            .map(|b| b.path.to_uppercase())
-            .collect();
-        cand.into_iter()
-            .filter(|(_, path)| !bad.contains(&path.to_uppercase()))
-            .take(limit)
-            .collect()
+        })
     }
 
     /// 闲时低速补齐:缺缓存的普通照片,按 id 顺序每轮取一小批。
     pub fn missing_idle(&self, skip: &[i64], limit: usize) -> Vec<(i64, String)> {
+        let pats = crate::scan::exclusion_like_prefixes(self);
+        self.missing_idle_excl(skip, limit, &pats)
+    }
+
+    /// [`Store::missing_idle`] 的可注入版:自有目录前缀由调用方给。
+    ///
+    /// 生产口径是 [`crate::scan::exclusion_like_prefixes`];单测传固定前缀,
+    /// 免得断言跟着用户的 `data.location` 漂移。
+    fn missing_idle_excl(
+        &self,
+        skip: &[i64],
+        limit: usize,
+        pats: &[String],
+    ) -> Vec<(i64, String)> {
         if limit == 0 {
             return Vec::new();
         }
         // 只按 `thumb_ok=0` 取行(叠加 `rich_state=0` 会让被 `promote_dir`
-        // 抬起的行同时命中两条队列);坏文件台账与排除目录在 Rust 侧过滤。
+        // 抬起的行同时命中两条队列);坏文件台账与自有目录都在 SQL 里排掉 ——
+        // 排不干净的话低 id 那批会被 Rust 侧整批滤空,队列就不再收敛。
         let mut sql = String::from(
-            "SELECT id, path, parent FROM photos
-             WHERE thumb_ok=0",
+            "SELECT p.id, p.path FROM photos p
+             LEFT JOIN bad_media b ON b.path = p.path
+             WHERE p.thumb_ok=0 AND b.path IS NULL",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if !skip.is_empty() {
             params.push(Box::new(skip_json(skip)));
             sql.push_str(&format!(
-                " AND id NOT IN (SELECT value FROM json_each(?{}))",
+                " AND p.id NOT IN (SELECT value FROM json_each(?{}))",
                 params.len()
             ));
         }
-        sql.push_str(" ORDER BY id");
-        params.push(Box::new(limit as i64 * 4));
+        if !pats.is_empty() {
+            // 自有数据目录在 SQL 里排掉:前缀已是整级 LIKE 模式(见
+            // [`crate::scan::Exclusions::own_prefix_globs`])。走 LIKE 而不是
+            // `=` —— 目录名大小写在库两侧不保证一致。
+            let n = params.len() + 1;
+            // ESCAPE 的字面量只能是一个字符:SQL 里写 `'\'`。Rust 串里是
+            // `'\\'` —— 多写一个反斜杠会让整条语句在**执行期**报
+            // 「ESCAPE expression must be a single character」,而取行的兜底
+            // 是交空手,队列会静默停摆(不报错、也不出活)。
+            //
+            // 子查询的列名只能 `AS g` + `g.value`:`json_each(?) AS g(key)`
+            // 这种写法是语法错误,整条语句 prepare 不出来。
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM json_each(?{n}) AS g
+                    WHERE p.parent LIKE g.value ESCAPE '\\')"
+            ));
+            params.push(Box::new(str_json(pats)));
+        }
+        sql.push_str(" ORDER BY p.id");
+        // 留出余量给会话级跳过账(云占位),口径同 `missing_tier_pass`。
+        params.push(Box::new((limit * 2 + 16) as i64));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
-        let cand: Vec<(i64, String, String)> = self.read(|conn| {
+        let sql = sql;
+        self.read(move |conn| {
             let mut st = match conn.prepare(&sql) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
             let refs: Vec<&dyn rusqlite::ToSql> = params.iter().map(|b| b.as_ref()).collect();
-            st.query_map(refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            st.query_map(refs.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))
                 .ok()
-                .map(|it| it.filter_map(|r| r.ok()).collect())
+                .map(|it| it.filter_map(|r| r.ok()).take(limit).collect())
                 .unwrap_or_default()
-        });
-        // 台账一次读进内存(路径转大写,与原来的 upper() 口径一致)。
-        let bad: std::collections::HashSet<String> = self
-            .bad_media()
-            .into_iter()
-            .map(|b| b.path.to_uppercase())
-            .collect();
-        let excl = crate::scan::Exclusions::from_store(self);
-        cand.into_iter()
-            .filter(|(_, _, parent)| excl.exclude_layer_dir(Path::new(parent)).is_none())
-            .filter(|(_, path, _)| !bad.contains(&path.to_uppercase()))
-            .take(limit)
-            .map(|(id, path, _)| (id, path))
-            .collect()
+        })
     }
 
     /// 待派生队列里的行(`rich_state=1`)。
@@ -4019,15 +4100,21 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
-        let mut sql = String::from("SELECT id, path FROM photos WHERE rich_state=1");
+        // 坏文件台账在 SQL 里就排掉(口径同 `missing_idle`):否则台账里的行
+        // 每轮都被取回来、又当场被 Rust 侧滤掉,派生队列永远差这几行收敛不了。
+        let mut sql = String::from(
+            "SELECT p.id, p.path FROM photos p
+             LEFT JOIN bad_media b ON b.path = p.path
+             WHERE p.rich_state=1 AND b.path IS NULL",
+        );
         if settle {
             // thumb_ok=0 是第一次派生(新照片),不压;thumb_ok=1 是内容改过要
             // 重做的旧照片,给它一段安静期。归一后的 mtime 是 UNIX 秒。
             sql.push_str(
-                " AND (thumb_ok=0 OR
-                   CASE WHEN mtime >= 100000000000000 THEN mtime / 1000000
-                        WHEN mtime >= 100000000000 THEN mtime / 1000
-                        ELSE mtime END
+                " AND (p.thumb_ok=0 OR
+                   CASE WHEN p.mtime >= 100000000000000 THEN p.mtime / 1000000
+                        WHEN p.mtime >= 100000000000 THEN p.mtime / 1000
+                        ELSE p.mtime END
                    <= CAST(strftime('%s','now') AS INTEGER) - 20)",
             );
         }
@@ -4039,22 +4126,34 @@ impl Store {
             .collect();
         let mut priority_order = String::new();
         if !dirs.is_empty() {
-            let (filter, rank) = priority_dir_sql("parent", &dirs, &mut params);
+            let (filter, rank) = priority_dir_sql("p.parent", &dirs, &mut params);
             sql.push_str(&filter);
             priority_order = format!("{rank}, ");
         }
         for id in skip {
             params.push(Box::new(*id));
-            sql.push_str(&format!(" AND id<>?{}", params.len()));
+            sql.push_str(&format!(" AND p.id<>?{}", params.len()));
+        }
+        // 自有数据目录按整级前缀排(口径同 `missing_idle_excl`):缓存自己的
+        // 产物不该再排进派生队列,否则每轮都白取一批。
+        let pats = crate::scan::exclusion_like_prefixes(self);
+        if !pats.is_empty() {
+            let n = params.len() + 1;
+            // ESCAPE 字面量只能一个字符,口径同 `missing_idle_excl`。
+            sql.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM json_each(?{n}) AS g
+                    WHERE p.parent LIKE g.value ESCAPE '\\')"
+            ));
+            params.push(Box::new(str_json(&pats)));
         }
         // 最近变更优先:同一批里先做用户刚动过的照片。mtime 在历史库里有
         // 秒 / 毫秒 / 100ns 三种写法,沿用时间线的归一表达式再排。
         sql.push_str(" ORDER BY ");
         sql.push_str(&priority_order);
         sql.push_str(
-            "CASE WHEN mtime >= 100000000000000 THEN mtime / 1000000
-                            WHEN mtime >= 100000000000 THEN mtime / 1000
-                            ELSE mtime END DESC, id",
+            "CASE WHEN p.mtime >= 100000000000000 THEN p.mtime / 1000000
+                            WHEN p.mtime >= 100000000000 THEN p.mtime / 1000
+                            ELSE p.mtime END DESC, p.id",
         );
         params.push(Box::new(limit as i64));
         sql.push_str(&format!(" LIMIT ?{}", params.len()));
@@ -4916,6 +5015,27 @@ fn skip_json(skip: &[i64]) -> String {
         "[{}]",
         skip.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
     )
+}
+
+/// 字符串名单绑成 JSON 数组(路径类名单走 `json_each`,免逐个拼参数)。
+fn str_json(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|s| {
+            let mut o = String::with_capacity(s.len() + 2);
+            o.push('"');
+            for ch in s.chars() {
+                // 反斜杠是 LIKE 的转义前导,JSON 串里也要转义:两层各加一层。
+                if ch == '"' || ch == '\\' {
+                    o.push('\\');
+                }
+                o.push(ch);
+            }
+            o.push('"');
+            o
+        })
+        .collect();
+    format!("[{}]", quoted.join(","))
 }
 
 /// 目录子树匹配用的两条 LIKE 模式:(直属该目录, 该目录子树)。
@@ -6982,8 +7102,8 @@ mod tests {
             let c = store.test_conn();
             for id in [1i64, 2, 3] {
                 c.execute(
-                    "INSERT INTO photos(id,path,parent,mtime,size,rich_state)
-                     VALUES(?1,'/x/' || ?1 || '.jpg','/x',0,0,0)",
+                    "INSERT INTO photos(id,path,parent,mtime,size,rich_state,thumb_ok)
+                     VALUES(?1,'/x/' || ?1 || '.jpg','/x',0,0,0,0)",
                     rusqlite::params![id],
                 )
                 .unwrap();
@@ -6995,6 +7115,56 @@ mod tests {
             .map(|(id, _)| id)
             .collect();
         assert_eq!(ids, vec![3], "闲时队列跳过名单生效");
+    }
+
+    /// 坏文件台账与自有目录都在 SQL 里排掉 —— 排不干净的话低 id 那批会被
+    /// Rust 侧整批滤空,队列就不再收敛。
+    #[test]
+    fn missing_idle_drops_bad_media_and_own_dirs_in_sql() {
+        let store = Store::open_mem().unwrap();
+        // 种子数据写完就放锁:取行走 `store.read()`(内存库回退写连接),
+        // 守卫没释放会把自己锁死。
+        let c = store.test_conn();
+        // 台账里立过案的:大小写不同也要排掉(台账路径列是 NOCASE 口径)。
+        c.execute(
+            "INSERT INTO photos(id,path,parent,mtime,size,rich_state,thumb_ok)
+             VALUES(1,'D:\\Pic\\a.jpg','D:\\Pic',0,0,1,0)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bad_media(path,reason,since) VALUES('D:\\pic\\A.jpg','decode',0)",
+            [],
+        )
+        .unwrap();
+        // 自家缓存目录下的行:按整级前缀排掉,但同名更长的目录不放行。
+        for (id, parent) in [
+            (2i64, "D:\\maliang\\cache"),
+            (3, "D:\\maliang\\cache\\thumbs"),
+            (4, "D:\\maliang\\cached_photos"),
+        ] {
+            c.execute(
+                "INSERT INTO photos(id,path,parent,mtime,size,rich_state,thumb_ok)
+                 VALUES(?1,?2,?2,0,0,1,0)",
+                rusqlite::params![id, format!("{parent}\\p.jpg")],
+            )
+            .unwrap();
+        }
+        drop(c);
+        // 只给这一个自有前缀,免得断言跟着用户的 data.location 漂移;
+        // `from_store` 会把真实缓存目录也塞进来,这里不用。
+        let excl = crate::scan::Exclusions::default().with_own_prefix("D:\\maliang\\cache");
+        let pats = excl.own_prefix_globs();
+        assert!(
+            !pats.is_empty(),
+            "自有前缀应能转成 LIKE 模式,实际为空"
+        );
+        let got: Vec<i64> = store
+            .missing_idle_excl(&[], 10, &pats)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(got, vec![4], "台账与自有目录在 SQL 里排掉,同名长目录保留");
     }
 
     #[test]
