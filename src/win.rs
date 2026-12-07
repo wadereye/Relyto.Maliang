@@ -1473,6 +1473,269 @@ pub fn activate_running_instance() {
     }
 }
 
+// ---- 启动清场(清理本程序残留的子进程) ----
+
+/// 本程序自有子进程的命令行标记。
+///
+/// 背景:GUI 主进程会经 UAC 拉起若干一次性提权子进程(`--mft-scan` /
+/// `--apply-update` 等)。正常路径它们跑完即退;但 UAC 被拒、helper 卡死
+/// 或断电时,残留进程会一直占着 CPU/文件句柄。启动时枚举一遍,把带这些
+/// 标记的旧进程收掉,保证"扫描/更新辅助永不残留"。
+///
+/// 只清**命令行含本标记**的进程 —— 不碰服务(`--service` 由 SCM 管理,
+/// 有独立生命周期),也不碰任何第三方程序。
+#[cfg(windows)]
+const OWN_CHILD_MARKERS: [&str; 4] = [
+    "--mft-scan",
+    "--apply-update",
+    "--restore-service",
+    "--install-service",
+];
+
+/// 启动清场:终止残留的本程序子进程,返回被收掉的进程数。
+///
+/// 判定口径:可执行文件名与当前进程相同(同映像),且命令行含任一标记。
+/// 当前进程自身一律跳过;`--service` 虽同名,但它的命令行不含上面任何
+/// 标记,天然不会被误杀。非 Windows 为无操作。
+pub fn reap_stale_children() -> usize {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+        };
+
+        let Ok(self_exe) = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase())
+        else {
+            return 0;
+        };
+        let self_pid = std::process::id();
+        let mut killed = 0usize;
+
+        // SAFETY: 快照与枚举均为只读;句柄在每条路径上都会关闭。
+        let snapshot =
+            unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        let Ok(snapshot) = snapshot else { return 0 };
+        let mut entry = PROCESSENTRY32 {
+            dwSize: std::mem::size_of::<PROCESSENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32First(snapshot, &mut entry) };
+        while ok.is_ok() {
+            let pid = entry.th32ProcessID;
+            // windows 0.58 把 szExeFile 绑成 [i8; 260]:先转无符号字节再当 UTF-16 解。
+            let name = {
+                let bytes: &[u8] = unsafe {
+                    std::slice::from_raw_parts(
+                        entry.szExeFile.as_ptr() as *const u8,
+                        entry.szExeFile.len(),
+                    )
+                };
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
+                String::from_utf16_lossy(&units[..end]).to_lowercase()
+            };
+            ok = unsafe { Process32Next(snapshot, &mut entry) };
+            // 只处理同名映像、非自身的进程。
+            if pid == self_pid || !self_exe.ends_with(&format!("\\{name}")) {
+                continue;
+            }
+            // 打开进程:先拿查询权读命令行,读不到就不算命中,不误杀。
+            let handle = unsafe {
+                OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
+            };
+            let Ok(handle) = handle else { continue };
+            let cmdline = read_process_commandline(handle);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            let hit = OWN_CHILD_MARKERS.iter().any(|m| cmdline.contains(m));
+            if !hit {
+                continue;
+            }
+            // 终止:权限不足(如服务进程)时 OpenProcess 会失败,直接跳过。
+            let term = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) };
+            if let Ok(h) = term {
+                unsafe {
+                    let _ = windows::Win32::System::Threading::TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+                killed += 1;
+                crate::diag::log("reap_stale_children", &format!("pid={pid} name={name}"));
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(snapshot);
+        }
+        killed
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// 读目标进程的完整命令行。
+///
+/// 实现:`NtQueryInformationProcess(ProcessBasicInformation)` 拿 PEB 地址,
+/// 再顺着 PEB → ProcessParameters → UNICODE_STRING 读命令行(64 位指针宽度)。
+/// 任何一步失败都返回空串 —— 读不到就不算命中,绝不误杀。
+#[cfg(windows)]
+fn read_process_commandline(handle: windows::Win32::Foundation::HANDLE) -> String {
+    use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation,
+    };
+
+    // PEB 与 ProcessParameters 的指针宽度按 64 位处理(本程序只跑 x64)。
+    #[repr(C)]
+    struct PebLite {
+        reserved0: [u64; 2],
+        ldr: u64,
+        process_parameters: u64,
+    }
+    #[repr(C)]
+    struct ProcessParams {
+        reserved0: [u64; 2],
+        command_line: u64, // UNICODE_STRING*
+    }
+    #[repr(C)]
+    struct UnicodeStr {
+        length: u16,
+        maximum_length: u16,
+        buffer: u64, // PWSTR
+    }
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct BasicInfo {
+        exit_status: i32,
+        peb_base: u64,
+        affinity_mask: u64,
+        base_priority: i32,
+        reserved0: u64,
+        reserved1: u64,
+        unique_process_id: u64,
+        inherited_from_unique_process_id: u64,
+        quota_ptr: u64,
+        quota_block: u64,
+    }
+
+    // SAFETY: BasicInfo 是调用方缓冲区;长度与结构体一致。
+    let mut bi = BasicInfo {
+        exit_status: 0,
+        peb_base: 0,
+        affinity_mask: 0,
+        base_priority: 0,
+        reserved0: 0,
+        reserved1: 0,
+        unique_process_id: 0,
+        inherited_from_unique_process_id: 0,
+        quota_ptr: 0,
+        quota_block: 0,
+    };
+    let mut ret_len = 0u32;
+    // SAFETY: 信息类 0 = ProcessBasicInformation;内核只写入不超过给定长度的字节。
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            std::ptr::from_mut(&mut bi).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<BasicInfo>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status != windows::Win32::Foundation::NTSTATUS(0) || bi.peb_base == 0 {
+        return String::new();
+    }
+
+    // ② 读 PEB 本体(取 ProcessParameters 指针)。
+    let mut peb = PebLite {
+        reserved0: [0; 2],
+        ldr: 0,
+        process_parameters: 0,
+    };
+    let mut got = 0usize;
+    // SAFETY: 读目标进程内存需要其内存读权限(打开句柄时已带)。
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            bi.peb_base as *const std::ffi::c_void,
+            std::ptr::from_mut(&mut peb).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<PebLite>(),
+            Some(std::ptr::from_mut(&mut got).cast::<usize>()),
+        )
+    }
+    .is_ok();
+    if !ok || got != std::mem::size_of::<PebLite>() || peb.process_parameters == 0 {
+        return String::new();
+    }
+
+    let mut pp = ProcessParams {
+        reserved0: [0; 2],
+        command_line: 0,
+    };
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            peb.process_parameters as *const std::ffi::c_void,
+            std::ptr::from_mut(&mut pp).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<ProcessParams>(),
+            Some(std::ptr::from_mut(&mut got).cast::<usize>()),
+        )
+    }
+    .is_ok();
+    if !ok || got != std::mem::size_of::<ProcessParams>() || pp.command_line == 0 {
+        return String::new();
+    }
+
+    let mut us = UnicodeStr {
+        length: 0,
+        maximum_length: 0,
+        buffer: 0,
+    };
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            pp.command_line as *const std::ffi::c_void,
+            std::ptr::from_mut(&mut us).cast::<std::ffi::c_void>(),
+            std::mem::size_of::<UnicodeStr>(),
+            Some(std::ptr::from_mut(&mut got).cast::<usize>()),
+        )
+    }
+    .is_ok();
+    if !ok || got != std::mem::size_of::<UnicodeStr>() || us.buffer == 0 {
+        return String::new();
+    }
+
+    let n = (us.length as usize / 2).min(2048);
+    let mut chars = vec![0u16; n];
+    let mut got = 0usize;
+    // SAFETY: 目标缓冲由内核按 UNICODE_STRING 长度填充,不超过 maximum_length。
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            us.buffer as *const std::ffi::c_void,
+            chars.as_mut_ptr().cast::<std::ffi::c_void>(),
+            n * 2,
+            Some(std::ptr::from_mut(&mut got).cast::<usize>()),
+        )
+    }
+    .is_ok();
+    if !ok {
+        return String::new();
+    }
+    String::from_utf16_lossy(&chars)
+}
+
 /// 弹「已在运行」提示框。放在激活已有窗口之后,用户先看到切换、再看到说明。
 pub fn alert_already_running() {
     #[cfg(windows)]

@@ -689,6 +689,8 @@ pub struct App {
     confirm_folder_remove: Option<String>,
     /// 回执第二位是「是否需要重建视图」:启动静默 XMP 增量 0 改动时免重建。
     maint_rx: Option<mpsc::Receiver<Result<(String, bool), String>>>,
+    /// XMP 旁文件后台同步的回报通道(首项 = 失败张数)。
+    xmp_rx: Option<mpsc::Receiver<usize>>,
     /// 照片拼片进度通道。
     movie_rx: Option<mpsc::Receiver<crate::movie::Progress>>,
     /// 拼片进度(已完成帧、总帧数);None = 未在合成。
@@ -740,6 +742,10 @@ pub struct App {
     /// 当前档位已生成缩略图的数量(状态栏用)。
     /// 只在切档 / 批次回报 / 重建图库时刷新 —— 逐帧查库会抢锁且白跑 COUNT(*)。
     tier_cached: usize,
+    /// 自上次真查库以来后台又生成了一批(状态栏计数按 2s 节流重查,
+    /// 不再每批同步 COUNT —— 大批量时那是每批一次全表扫描)。
+    tier_dirty: bool,
+    tier_last: Instant,
     /// 图库行集的版本号(每次 rebuild 自增)。缓存的派生数据靠它判新旧。
     rows_gen: u64,
     grid_layouts: GridLayouts,
@@ -2284,6 +2290,8 @@ const RECENT_LIMIT: usize = 250;
 
 /// 「最近更新」两次重算的最小间隔:补图洪峰期每批都查库会抢写锁。
 const RECENT_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(2);
+/// 状态栏「N缓存 x/y」计数的重查间隔(后台批次只置脏,这里统一收账)。
+const TIER_COUNT_GAP: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// 相册头日期:`YYYY-MM-DD` → `YYYY年M月D日`;没有 EXIF 日期时原样返回空串。
 fn cn_date(s: &str) -> String {
@@ -3258,6 +3266,8 @@ impl App {
             thumb_decode_budget: crate::scroll::MAX_THUMB_DECODE_BYTES_PER_FRAME,
             thumb_decode_count: 0,
             tier_cached: 0,
+            tier_dirty: false,
+            tier_last: Instant::now(),
             rows_gen: 0,
             grid_layouts: GridLayouts::new(),
             fx_cache: std::cell::RefCell::new(FxCache::new()),
@@ -3407,6 +3417,7 @@ impl App {
             watched: Vec::new(),
             confirm_folder_remove: None,
             maint_rx: None,
+            xmp_rx: None,
             movie_rx: None,
             movie_progress: None,
             movie_secs: 2.0,
@@ -6644,24 +6655,36 @@ impl App {
     }
 
     /// 星标/标签变更后镜像到 XMP，不复制、移动或改写原图。
-    fn sync_xmp(&mut self, id: i64, star: i32) {
-        let path = match self.rows.iter().find(|r| r.id == id) {
-            Some(r) => r.path.clone(),
-            None => return,
-        };
-        let tags = match timeline::tags_of(&self.store, id) {
-            Ok(tags) => tags,
-            Err(e) => {
-                self.status = t_with("读取标签失败:{e}", &[("e", e.to_string())]);
-                return;
-            }
-        };
-        let meta = crate::xmp::Meta { star, tags };
-        if let Err(e) = crate::xmp::write(Path::new(&path), &meta) {
-            self.status = t_with("写入 XMP 失败:{e}", &[("e", e.to_string())]);
+    /// 把若干张的 XMP 旁文件同步排进后台线程(UI 线程只投递,不等磁盘)。
+    ///
+    /// 原实现逐张在 UI 线程里「查标签 → 写 sidecar」,批量加星/加标签时
+    /// 几百张就是几百次同步磁盘 IO,界面直接冻住。改法:一次任务带上全部
+    /// (id, path, star),标签查询与写盘都在 worker 里做;失败张数回报状态栏。
+    /// 同一 id 重复投递无妨 —— sidecar 是幂等覆盖,后写赢。
+    fn queue_xmp_sync(&mut self, jobs: Vec<(i64, String, i32)>) {
+        if jobs.is_empty() {
+            return;
         }
-        // 标签增删后刷新视图 > 标签 的左侧列表面板
-        self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+        let store = self.store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.xmp_rx = Some(rx);
+        std::thread::spawn(move || {
+            let mut failed = 0usize;
+            for (id, path, star) in jobs {
+                let tags = match timeline::tags_of(&store, id) {
+                    Ok(tags) => tags,
+                    Err(_) => {
+                        failed += 1;
+                        continue;
+                    }
+                };
+                let meta = crate::xmp::Meta { star, tags };
+                if crate::xmp::write(Path::new(&path), &meta).is_err() {
+                    failed += 1;
+                }
+            }
+            let _ = tx.send(failed);
+        });
     }
 
     /// 对当前选中项加/取消星标;无选中时作用于预览照片。
@@ -6674,13 +6697,15 @@ impl App {
         } else {
             self.sel.iter().copied().collect()
         };
+        let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             let _ = timeline::set_star(&self.store, id, star);
             if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
                 r.star = star;
+                jobs.push((id, r.path.clone(), star));
             }
-            self.sync_xmp(id, star);
         }
+        self.queue_xmp_sync(jobs);
     }
 
     /// 编辑 > 从图库中移除:只删索引,不删磁盘文件(有确认窗)。
@@ -8500,8 +8525,12 @@ impl App {
     ///
     /// 这个数只在切档 / 后台批次回报 / 重建图库时变,
     /// 逐帧查是一次 `COUNT(*)` 还要和后台线程抢库锁,所以缓存起来。
+    /// 后台批次回报只置脏,由 update 按 [`TIER_COUNT_GAP`] 节流重查 ——
+    /// 万张库连出几百批时,每批一次同步 COUNT 会把 UI 帧拖出毛刺。
     fn refresh_tier_count(&mut self) {
         self.tier_cached = self.store.tier_count(self.thumb_tier as u8);
+        self.tier_dirty = false;
+        self.tier_last = Instant::now();
     }
 
     /// 切换缩略图档位。    ///
@@ -9804,13 +9833,17 @@ impl App {
         }
         let ids = self.tag_batch_ids.clone();
         let mut ok = 0usize;
+        let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             if timeline::add_tag(&self.store, id, &name).is_ok() {
                 let star = self.star_of(id);
-                self.sync_xmp(id, star);
+                if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+                    jobs.push((id, r.path.clone(), star));
+                }
                 ok += 1;
             }
         }
+        self.queue_xmp_sync(jobs);
         self.tags = timeline::all_tags(&self.store).unwrap_or_default();
         self.status = t_with("已给 {p1} 张照片加标签", &[("p1", ok.to_string())]).into();
         self.tag_batch_open = false;
@@ -9974,10 +10007,15 @@ impl App {
             || ops.remove_tags.iter().any(|s| !s.trim().is_empty())
             || ops.caption.as_deref().is_some_and(|s| !s.trim().is_empty());
         if metadata {
-            for id in &ids {
-                self.sync_xmp(*id, self.star_of(*id));
-            }
+            let jobs = ids
+                .iter()
+                .filter_map(|id| self.rows.iter().find(|r| r.id == *id))
+                .map(|r| (r.id, r.path.clone(), r.star))
+                .collect();
+            self.queue_xmp_sync(jobs);
         }
+        // 标签增删也要刷标签面板(rebuild 会刷,但面板可能先于 rebuild 上屏)。
+        self.tags = timeline::all_tags(&self.store).unwrap_or_default();
         self.rebuild();
         self.batch_edit_open = false;
         if let Some(error) = report.errors.first() {
@@ -10040,6 +10078,27 @@ impl App {
         }
     }
 
+    /// 单张加标签 + XMP 后台同步(抽屉标签页与 AI 自动标签采纳共用)。
+    fn add_tag_sync_xmp(&mut self, id: i64, tag: &str) {
+        if timeline::add_tag(&self.store, id, tag).is_err() {
+            return;
+        }
+        self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+        if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+            let job = vec![(id, r.path.clone(), r.star)];
+            self.queue_xmp_sync(job);
+        }
+    }
+
+    /// 一批照片 id → XMP 同步任务(路径与星标取自当前视图行;不在视图里的跳过 ——
+    /// 那些多半是快速查找页的命中,本就不该写旁文件)。
+    fn xmp_jobs_for(&self, ids: &[i64]) -> Vec<(i64, String, i32)> {
+        ids.iter()
+            .filter_map(|id| self.rows.iter().find(|r| r.id == *id))
+            .map(|r| (r.id, r.path.clone(), r.star))
+            .collect()
+    }
+
     /// 标签编辑(输入框 + 色标 + 点 ✕ 移除)。
     fn tags_editor(&mut self, ui: &mut egui::Ui, id: i64) {
         ui.horizontal(|ui| {
@@ -10049,15 +10108,13 @@ impl App {
             {
                 let t = std::mem::take(&mut self.input_tag);
                 if !t.is_empty() {
-                    let _ = timeline::add_tag(&self.store, id, &t);
-                    self.sync_xmp(id, self.star_of(id));
+                    self.add_tag_sync_xmp(id, &t);
                 }
             }
             if ui.button(t("添加")).clicked() {
                 let t = std::mem::take(&mut self.input_tag);
                 if !t.is_empty() {
-                    let _ = timeline::add_tag(&self.store, id, &t);
-                    self.sync_xmp(id, self.star_of(id));
+                    self.add_tag_sync_xmp(id, &t);
                 }
             }
         });
@@ -10081,7 +10138,11 @@ impl App {
                             }
                             if ui.small_button(format!("{t} ✕")).clicked() {
                                 let _ = timeline::remove_tag(&self.store, id, &t);
-                                self.sync_xmp(id, self.star_of(id));
+                                self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+                                if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+                                    let job = vec![(id, r.path.clone(), r.star)];
+                                    self.queue_xmp_sync(job);
+                                }
                             }
                         });
                     }
@@ -10115,7 +10176,9 @@ impl App {
         if let Some(&idx) = self.id_row.get(&id) {
             self.rows[idx].star = new;
         }
-        self.sync_xmp(id, new);
+        if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+            self.queue_xmp_sync(vec![(id, r.path.clone(), new)]);
+        }
     }
 
     /// 抽屉作用的照片:优先单图预览里那张,其次第一个选中项。
@@ -10244,7 +10307,11 @@ impl App {
                     }
                     if ui.small_button(&n).clicked() {
                         let _ = timeline::add_tag(&self.store, id, &n);
-                        self.sync_xmp(id, self.star_of(id));
+                        self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+                        if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+                            let job = vec![(id, r.path.clone(), r.star)];
+                            self.queue_xmp_sync(job);
+                        }
                     }
                 });
             }
@@ -10279,7 +10346,13 @@ impl App {
             for (_, _, name) in tags {
                 if ui.small_button(&name).clicked() {
                     match timeline::add_tag(&self.store, id, &name) {
-                        Ok(()) => self.sync_xmp(id, self.star_of(id)),
+                        Ok(()) => {
+                            self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+                            if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+                                let job = vec![(id, r.path.clone(), r.star)];
+                                self.queue_xmp_sync(job);
+                            }
+                        }
                         Err(e) => {
                             self.status = t_with("添加标签失败:{e}", &[("e", e.to_string())]);
                         }
@@ -13075,10 +13148,8 @@ impl App {
                         if self.sel_tag.as_deref() == Some(old.as_str()) {
                             self.sel_tag = Some(new.clone());
                         }
-                        for id in ids {
-                            let star = self.star_of(id);
-                            self.sync_xmp(id, star);
-                        }
+                        let jobs = self.xmp_jobs_for(&ids);
+                        self.queue_xmp_sync(jobs);
                         self.tags = timeline::all_tags(&self.store)
                             .unwrap_or_default();
                         self.tag_rename = None;
@@ -13116,10 +13187,8 @@ impl App {
                         if self.sel_tag.as_deref() == Some(name.as_str()) {
                             self.sel_tag = None;
                         }
-                        for id in ids {
-                            let star = self.star_of(id);
-                            self.sync_xmp(id, star);
-                        }
+                        let jobs = self.xmp_jobs_for(&ids);
+                        self.queue_xmp_sync(jobs);
                         self.tags = timeline::all_tags(&self.store)
                             .unwrap_or_default();
                         self.tag_delete = None;
@@ -16376,9 +16445,10 @@ impl eframe::App for App {
                 for id in &got {
                     self.adopt_seen.remove(id);
                 }
-                // 库里刚多了一批已生成记录,顺手刷新;不写 status ——
-                // 逐批覆盖会让状态栏文字一直跳,进度看「N缓存 x/y」就够了。
-                self.refresh_tier_count();
+                // 库里刚多了一批已生成记录,置脏让 update 按节流重查;
+                // 不写 status —— 逐批覆盖会让状态栏文字一直跳,
+                // 进度看「N缓存 x/y」就够了。
+                self.tier_dirty = true;
                 // 只有 Normal 档回写 thumb_ok,「最近更新」的入组门槛才跟着动。
                 if self.thumb_tier == crate::thumbs::Tier::Normal {
                     self.recent_dirty = true;
@@ -16394,6 +16464,11 @@ impl eframe::App for App {
         // 新缩略图落盘 → 「最近更新」按节流收人(尾批由后台定时重绘兜住)。
         if self.recent_dirty && self.recent_at.elapsed() >= RECENT_REFRESH_GAP {
             self.refresh_recent();
+        }
+        // 缓存计数按节流重查(与 recent 同口径):后台连出几百批时,
+        // 每批一次同步 COUNT(*) 会把 UI 帧拖出毛刺。
+        if self.tier_dirty && self.tier_last.elapsed() >= TIER_COUNT_GAP {
+            self.refresh_tier_count();
         }
         // 预览后台完成信号 → 清掉预览纹理缓存,让下一帧重新加载。
         if let Some(w) = &self.preview_bg {
@@ -16543,6 +16618,21 @@ impl eframe::App for App {
             if self.wallpaper_rx.is_some() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(200));
             }
+        }
+        // XMP 旁文件后台同步回报:只报失败张数,成功不打扰。
+        if let Some(rx) = &self.xmp_rx {
+            if let Ok(failed) = rx.try_recv() {
+                self.xmp_rx = None;
+                if failed > 0 {
+                    self.status = t_with(
+                        "{p1} 张照片的 XMP 旁文件写入失败(原图不受影响)",
+                        &[("p1", failed.to_string())],
+                    );
+                }
+            }
+        }
+        if self.xmp_rx.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         // 图库维护(备份/压缩/清理缺失)结果轮询
         if let Some(rx) = &self.maint_rx {
@@ -16845,12 +16935,19 @@ impl eframe::App for App {
                         self.status = t("没有选中的照片").into();
                     } else {
                         let mut ok = 0usize;
+                        let mut jobs = Vec::with_capacity(self.sel.len());
                         for id in self.sel.iter().copied() {
                             if timeline::add_tag(&self.store, id, tag).is_ok() {
                                 ok += 1;
+                                if let Some(r) = self.rows.iter().find(|r| r.id == id) {
+                                    jobs.push((id, r.path.clone(), r.star));
+                                }
                             }
                         }
-                        self.rebuild();
+                        // 加标签只动标签面板与 XMP 旁文件,行集/分组不受影响 ——
+                        // 不再全量 rebuild(万张库一下就是几百毫秒的 UI 冻结)。
+                        self.tags = timeline::all_tags(&self.store).unwrap_or_default();
+                        self.queue_xmp_sync(jobs);
                         self.status = t_with(
                             "已给 {p1} 张照片加标签",
                             &[("p1", ok.to_string())],

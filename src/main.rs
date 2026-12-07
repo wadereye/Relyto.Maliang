@@ -696,6 +696,15 @@ fn main() -> eframe::Result {
         let _t = diag::timer("stage.restore-service");
         update::restore_service_if_interrupted();
     }
+    // 启动清场:收掉上次残留的本程序子进程(UAC 被拒/卡死的扫描、更新 helper),
+    // 不让它们继续占 CPU 与文件句柄。只清同名映像且命令行带自有标记的进程。
+    {
+        let _t = diag::timer("stage.reap-stale");
+        let n = win::reap_stale_children();
+        if n > 0 {
+            diag::log("reap_stale_children.done", &format!("killed={n}"));
+        }
+    }
 
     // 单实例:同一登录会话只允许一个马良 GUI 进程。已有实例在跑时,
     // 激活它的主窗口并弹提示,本进程随即退出(命令行子命令/服务模式不在此列)。

@@ -1929,9 +1929,10 @@ impl Store {
         // rich_state / ext 是队列与快查的过滤条件,thumb_pending 供闲时补齐按
         // `thumb_ok=0` 取行,都要走索引。
         let _ = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_photos_rich_state ON photos(rich_state);
+            "             CREATE INDEX IF NOT EXISTS idx_photos_rich_state ON photos(rich_state);
              CREATE INDEX IF NOT EXISTS idx_photos_ext ON photos(ext);
              CREATE INDEX IF NOT EXISTS idx_photos_thumb_pending ON photos(thumb_ok, id);
+             CREATE INDEX IF NOT EXISTS idx_photos_xmp_pending ON photos(xmp_imported, id);
              CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
              CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
              CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster);
