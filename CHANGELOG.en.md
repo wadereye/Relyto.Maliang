@@ -4,6 +4,30 @@ All user-visible changes are documented here, newest first.
 中文版见 [CHANGELOG.md](./CHANGELOG.md)；the full feature list is in
 [README.md](./README.md).
 
+## Unreleased
+
+### Changed
+
+**Startup & background**
+
+- Stale child processes left over from a previous run are cleaned up at
+  startup and no longer compete for foreground resources.
+- The automatic face-scan resume at startup now re-checks the idle gate every
+  frame instead of checking once, so it is no longer skipped entirely when the
+  idle window is missed during launch.
+
+**UI responsiveness**
+
+- XMP sidecar writes for batch starring, tagging, and batch editing moved off
+  the UI thread; operations no longer stall on large libraries.
+- F1–F8 quick tags no longer trigger a full view rebuild, saving hundreds of
+  milliseconds of freeze on large libraries.
+- Thumbnail progress counting is throttled to once every 2 seconds instead of
+  a full-table count per batch.
+- Fixed the tag list panel not refreshing after adding/removing a tag on a
+  single photo or via batch editing; the XMP import query gained an index and
+  no longer scans the full table.
+
 ## 0.3.2 (2026-12-07)
 
 This release focuses on eliminating the idle spinning of the background index
