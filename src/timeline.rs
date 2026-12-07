@@ -289,33 +289,21 @@ pub fn tag_color_clause(first: usize, count: usize) -> String {
     )
 }
 
-/// 带排序与过滤的加载。
-///
-/// 过滤走 SQL 谓词(不是取回全表再在 UI 层筛):星标/视频/地理标记是
-/// `photos` 上的列,「只显示人物头像」需要 `faces` 表的 EXISTS,
-/// 大图库下这一步留在 SQL 侧才不必每帧搬全表。
-/// 排序键全部取自表列,SQL 拼串只用固定字面量(不接受外部输入)。
-///
-/// `month_keys`:非空时只装这些月份键的行(时间线分块加载用,
-/// 见 `App::lazy_months`)。月份口径与 [`by_month`] 一致:有 EXIF
-/// 拍摄时间取前 7 位,否则取文件时间的月份;两者都没有的行不受此限。
-pub fn load_query(
+/// 视图过滤谓词与按序参数(池名之外的部分),供取行与月份索引共用。
+/// `at` 由调用方给定起点并原地推进:`?N` 是**序号**不是个数,
+/// 跳过一个号会让后面所有参数错位,取行兜底是交空手(静默变空)。
+fn query_filter(
     store: &Store,
-    sort: SortBy,
-    reverse: bool,
     filters: &Filters,
-    month_keys: &[String],
-) -> Result<Vec<PhotoRow>> {
-    // 参数序号发号器:1 号已给相机池名,之后每要一个空位就取下一个号。
-    // `?N` 是**序号**不是个数 —— 跳号会让后面所有参数错位,
-    // 执行期报「参数个数不符」,而取行的兜底是交空手,视图会静默变空。
-    let mut param_at = PARAM_BASE;
-    let mut next_param = || {
-        let at = param_at;
-        param_at += 1;
-        at
+    at: &mut usize,
+) -> (Vec<String>, Vec<String>) {
+    let mut next = || {
+        let a = *at;
+        *at += 1;
+        a
     };
     let mut where_sql: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
     if filters.starred {
         where_sql.push("p.star > 0".into());
     }
@@ -340,33 +328,64 @@ pub fn load_query(
             where_sql.push(clause);
             Vec::new()
         } else {
-            let at = next_param();
-            where_sql.push(clause.replace('?', &format!("?{at}")));
+            let a = next();
+            where_sql.push(clause.replace('?', &format!("?{a}")));
             prefixes
         }
     };
-    // 搜索框文本:命中路径、标题或标签名任一即可(库内搜索范围)。
     let text = filters.text.trim();
     let has_text = !text.is_empty();
     if has_text {
-        let at = next_param();
+        let a = next();
         where_sql.push(format!(
-            "(p.path LIKE ?{at} ESCAPE '\\' OR COALESCE(p.caption,'') LIKE ?{at} ESCAPE '\\'
+            "(p.path LIKE ?{a} ESCAPE '\\' OR COALESCE(p.caption,'') LIKE ?{a} ESCAPE '\\'
               OR EXISTS (SELECT 1 FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
-                         WHERE pt.photo_id = p.id AND t.name LIKE ?{at} ESCAPE '\\'))"
+                         WHERE pt.photo_id = p.id AND t.name LIKE ?{a} ESCAPE '\\'))"
         ));
     }
     if !filters.tag_colors.is_empty() {
-        let first = next_param();
+        let first = next();
         where_sql.push(tag_color_clause(first, filters.tag_colors.len()));
     }
+    if !hidden_prefixes.is_empty() {
+        args.push(db::str_json(&hidden_prefixes));
+    }
+    if has_text {
+        args.push(format!("%{}%", like_escape(text)));
+    }
+    for color in &filters.tag_colors {
+        args.push(color.clone());
+    }
+    (where_sql, args)
+}
+
+/// 带排序与过滤的加载。
+///
+/// 过滤走 SQL 谓词(不是取回全表再在 UI 层筛):星标/视频/地理标记是
+/// `photos` 上的列,「只显示人物头像」需要 `faces` 表的 EXISTS,
+/// 大图库下这一步留在 SQL 侧才不必每帧搬全表。
+/// 排序键全部取自表列,SQL 拼串只用固定字面量(不接受外部输入)。
+///
+/// `month_keys`:非空时只装这些月份键的行(时间线分块加载用,
+/// 见 `App::lazy_months`)。月份口径与 [`by_month`] 一致:有 EXIF
+/// 拍摄时间取前 7 位,否则取文件时间的月份;两者都没有的行不受此限。
+pub fn load_query(
+    store: &Store,
+    sort: SortBy,
+    reverse: bool,
+    filters: &Filters,
+    month_keys: &[String],
+) -> Result<Vec<PhotoRow>> {
+    // 1 号给相机池名,过滤谓词从 2 号起发号;月份名单取下一个空位。
+    let mut param_at = PARAM_BASE;
+    let (mut where_sql, mut args) = query_filter(store, filters, &mut param_at);
     // 月份分块:只装已加载月份的行。月份口径与 `by_month` 一致 ——
     // 有 EXIF 拍摄时间取前 7 位,否则取文件时间的月份(归一到秒再按
     // 本地时区);名单里含空串时把「两种时间都没有」的行也放进来
     // (空串只匹配未知时间的行,不匹配有时间的行)。
     // 名单走 json_each 绑定,与隐藏子树同一套路。
     if !month_keys.is_empty() {
-        let at = next_param();
+        let at = param_at;
         where_sql.push(format!(
             "(EXISTS (SELECT 1 FROM json_each(?{at}) AS g WHERE
                        (g.value = '' AND COALESCE(p.taken_utc,'') = '' AND {MTIME_SQL} <= 0)
@@ -418,20 +437,8 @@ pub fn load_query(
     // 相机型号走字符串池 —— 行里只存 `cam_id`(INTEGER),
     // 字符串本体在 `string_pool` 里去重存一份(池化列)。
     // LEFT JOIN 保证:未池化的历史行(cam 有值、cam_id 为 NULL)仍能显示。
-    let pat = format!("%{}%", like_escape(text));
-    // 参数顺序须与占位符一致:池名 → 隐藏子树名单 → 搜索文本 → 标签色
-    // → 月份名单。月份名单是最后一个占位符,绑在 `month_keys` 上。
-    let hidden_json = db::str_json(&hidden_prefixes);
-    let mut args: Vec<String> = vec![CAM_POOL.to_string()];
-    if !hidden_prefixes.is_empty() {
-        args.push(hidden_json);
-    }
-    if has_text {
-        args.push(pat);
-    }
-    for color in &filters.tag_colors {
-        args.push(color.clone());
-    }
+    // 参数顺序:池名(1) → 过滤谓词的名单/文本/标签色(2 起) → 月份名单(末位)。
+    args.insert(0, CAM_POOL.to_string());
     if !month_keys.is_empty() {
         args.push(db::str_json(month_keys));
     }
@@ -662,6 +669,56 @@ fn month_from_mtime(mtime: i64) -> Option<String> {
         .timestamp_opt(secs, 0)
         .latest()
         .map(|d| d.format("%Y-%m").to_string())
+}
+
+/// 月份索引:只出分组键、张数、是否只能按文件时间归类,**不取行**。
+///
+/// 时间线分块时 `rows` 只装已加载月份,分组头却要覆盖全库 —— 用一次
+/// SQL 聚合拿全部分组元数据,配合 [`by_month`] 给已加载组填行下标。
+/// 过滤谓词与 [`load_query`] 共用,口径不会漂移。
+pub fn month_index(store: &Store, filters: &Filters, oldest_first: bool) -> Vec<(String, usize, bool)> {
+    let mut param_at = 1usize;
+    let (where_sql, args) = query_filter(store, filters, &mut param_at);
+    let tk = time_key_sql();
+    let sql = format!(
+        "SELECT COALESCE(substr({tk}, 1, 7), '') AS m, COUNT(*) AS n,
+                SUM(CASE WHEN COALESCE(p.taken_utc,'') <> '' THEN 1 ELSE 0 END) AS dated
+         FROM photos p
+         {}
+         GROUP BY m",
+        if where_sql.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_sql.join(" AND "))
+        }
+    );
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+    let mut out: Vec<(String, usize, bool)> = store
+        .read(|conn| -> Result<Vec<(String, usize, bool)>> {
+            let mut st = conn.prepare(&sql)?;
+            let rows = st
+                .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+                    let key: String = r.get(0)?;
+                    let n: i64 = r.get(1)?;
+                    let dated: i64 = r.get(2)?;
+                    Ok((key, n as usize, dated == 0))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    if !oldest_first {
+        out.reverse();
+    }
+    // 未知时间组两个方向都沉底(同 `by_month`)。
+    if let Some(i) = out.iter().position(|(k, _, _)| k.is_empty()) {
+        let u = out.remove(i);
+        out.push(u);
+    }
+    out
 }
 
 /// 按月聚合,返回 `(月份键 "YYYY-MM", 行下标, 整组是否只能按文件时间归类)`;
@@ -2334,6 +2391,31 @@ mod tests {
             Some("2026-10"),
             "反向:第一组是最旧月份"
         );
+    }
+
+    /// 月份索引覆盖全库分组:分块只装部分月份时,分组头不能跟着缩水。
+    #[test]
+    fn month_index_covers_all_groups() {
+        let store = Store::open_mem().unwrap();
+        insert_photo(&store, "/t/nov1.jpg", "/t", Some("2026-11-20T00:00:00"), 0, 0, 1, 1, None);
+        insert_photo(&store, "/t/nov2.jpg", "/t", Some("2026-11-03T00:00:00"), 0, 0, 2, 1, None);
+        insert_photo(&store, "/t/oct.jpg", "/t", Some("2026-10-15T00:00:00"), 0, 0, 3, 1, None);
+        insert_photo(&store, "/t/none.jpg", "/t", None, 0, 0, 0, 1, None);
+
+        let all = month_index(&store, &Filters::default(), false);
+        assert_eq!(
+            all,
+            vec![
+                ("2026-11".into(), 2, false),
+                ("2026-10".into(), 1, false),
+                (String::new(), 1, true),
+            ],
+            "分组元数据走全库,含张数与时间依据"
+        );
+        // 分块只装 11 月时,索引依旧有 3 组 —— 其余组才能画占位等滚动补载。
+        let loaded = load_query(&store, SortBy::Date, false, &Filters::default(), &["2026-11".into()]).unwrap();
+        assert_eq!(loaded.len(), 2, "行只装已加载月份");
+        assert_eq!(month_index(&store, &Filters::default(), false).len(), 3);
     }
 
     /// 组内全无 EXIF 拍摄时间 → 组头日期为空串(UI 改显示张数,不编造假日期)。

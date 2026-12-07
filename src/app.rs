@@ -523,7 +523,7 @@ pub struct App {
     shutdown: Arc<Shutdown>,
     store: Arc<Store>,
     rows: Vec<PhotoRow>,
-    months: Vec<(String, Vec<usize>, bool)>,
+    months: Vec<(String, Vec<usize>, bool, usize)>,
     /// 时间线视图「只装已加载月份」的开关(默认关)。大图库下 rebuild
     /// 一次装全库再全量排序,首帧要一秒多;开了之后只装已加载月份的行,
     /// 其余月份只画分组头,滚到附近再补。
@@ -1006,7 +1006,7 @@ pub struct App {
     people_sort: PeopleSort,
     /// 工具栏「新建相册」弹窗(选中照片时把选中项一并放进新相册)。
     album_new_win: bool,
-    /// 当前视图里尚未生成缩略图的张数(>0 → 工具栏最右的动画 spinner)。
+    /// 当前视图里 thumb_ok=0 的存量(只作启动诊断,不作忙碌判据)。
     pending_thumbs: usize,
     /// 壁纸设置结果通道(后台解码 + 落盘 + SystemParametersInfoW)。
     wallpaper_rx: Option<mpsc::Receiver<Result<String, String>>>,
@@ -4706,7 +4706,13 @@ impl App {
     /// 后台是否还有活在干(工具栏最右的动画指示灯)。
     fn busy(&self) -> bool {
         self.scan_busy.load(Ordering::Relaxed)
-            || self.pending_thumbs > 0
+            // 缩略图看 worker 的真实忙闲(空轮后置闲),不看视图里的缺图存量 ——
+            // 派生门判过"不做"的行永远 thumb_ok=0,按存量算灯会一直转。
+            || self
+                .thumb_bg
+                .as_ref()
+                .map(|w| w.active.load(Ordering::Relaxed))
+                .unwrap_or(false)
             // 装卸索引服务要等 UAC + 提权子进程(最长 120s),这期间算"在忙"。
             || self.svc_busy
             || self.export_rx.is_some()
@@ -5504,7 +5510,35 @@ impl App {
         }
         let t_rest = std::time::Instant::now();
         // 月份组序与组内行同向:未反向 = 新在前,勾了「反向排序」则旧在前。
-        self.months = timeline::by_month(&rows, self.sort_rev);
+        // 分组头走轻量索引(全库口径),行下标只给已加载月份 —— 否则
+        // `by_month(&rows)` 在分块时会把分组砍到只剩首月,滚动补载无从谈起。
+        if !month_keys.is_empty() {
+            let loaded: Vec<(String, Vec<usize>, bool)> =
+                timeline::by_month(&rows, self.sort_rev);
+            let mut by_key = std::collections::HashMap::new();
+            for (k, idxs, ft) in loaded {
+                by_key.insert(k, (idxs, ft));
+            }
+            self.months = timeline::month_index(&self.store, &self.filters, self.sort_rev)
+                .into_iter()
+                .map(|(k, n, ft)| {
+                    let (idxs, file_time) = by_key.remove(&k).unwrap_or((Vec::new(), ft));
+                    (k, idxs, file_time, n)
+                })
+                .collect();
+        } else {
+            self.months = timeline::by_month(&rows, self.sort_rev)
+                .into_iter()
+                .map(|(k, idxs, ft)| {
+                    let n = idxs.len();
+                    (k, idxs, ft, n)
+                })
+                .collect();
+        }
+        // 分块时再记一条:分组头是索引给的全量口径,不与 rows 混为一谈。
+        if diag_on && !month_keys.is_empty() {
+            crate::diag::log("rebuild.month-index", &format!("groups={}", self.months.len()));
+        }
         let mut seen = BTreeSet::new();
         let mut folders = Vec::new();
         for r in &rows {
@@ -5753,6 +5787,7 @@ impl App {
         if self.view == v && self.page == PageKind::Library {
             return;
         }
+        let from_timeline = self.view == ViewKind::Timeline;
         self.view = v;
         // 进时间线视图:分块加载只从第一个月份开始,其余滚到再补。
         if v == ViewKind::Timeline && self.lazy_months {
@@ -5761,6 +5796,11 @@ impl App {
         self.nav_open_drawer = Some(drawer_key(v));
         self.page = PageKind::Library;
         self.push_nav();
+        // 分块时 rows 只装了已加载月份:离开时间线要整库复原,
+        // 进入时间线要缩回首月(否则首帧又把全库装一遍)。
+        if self.lazy_months && (from_timeline || v == ViewKind::Timeline) {
+            self.rebuild();
+        }
     }
 
     /// 后退一站(工具栏左箭头 / Alt+←)。
@@ -17601,7 +17641,7 @@ impl eframe::App for App {
                         let clip = ui.clip_rect();
                         let band = 600.0f32;
                         let mut y = ui.cursor().top();
-                        for (key, idxs, file_time) in &months {
+                        for (key, idxs, file_time, count) in &months {
                             let loaded = !lazy || self.loaded_months.iter().any(|k| k == key);
                             let title = if key.is_empty() {
                                 t("未知时间").to_string()
@@ -17618,7 +17658,7 @@ impl eframe::App for App {
                                     "{p1}  ·  {p2} 张",
                                     &[
                                         ("p1", title),
-                                        ("p2", (idxs.len()).to_string()),
+                                        ("p2", count.to_string()),
                                     ],
                                 ))
                                 .size(12.0)
@@ -17627,20 +17667,23 @@ impl eframe::App for App {
                             );
                             ui.add_space(4.0);
                             let head_h = ui.cursor().top() - y;
-                            if loaded {
+                            let now_loaded = loaded
+                                || (y + head_h + 60.0 >= clip.min.y - band
+                                    && y <= clip.max.y + band);
+                            if now_loaded && !idxs.is_empty() {
+                                // 已加载且有行:正常画格子。
                                 new_keys.push(key.clone());
-                                self.photo_grid(ui, &format!("tl-{key}"), idxs);
-                            } else if y + head_h + 60.0 >= clip.min.y - band
-                                && y <= clip.max.y + band
-                            {
-                                // 未加载月份滚到预取带附近:本帧补进来。
-                                // 只补到视口下沿为止 —— 一次补一大片等于没分块。
-                                new_keys.push(key.clone());
-                                self.loaded_months.push(key.clone());
-                                changed = true;
                                 self.photo_grid(ui, &format!("tl-{key}"), idxs);
                             } else {
-                                // 占位:只占一行分组头的高度,不建行。
+                                if now_loaded {
+                                    // 滚到预取带附近:登记待补,本帧只画占位。
+                                    // 行要等下一帧 rebuild 装进来才有 —— 这一帧
+                                    // 若直接建网格就是一帧空白。
+                                    if !self.loaded_months.iter().any(|k| k == key) {
+                                        self.loaded_months.push(key.clone());
+                                    }
+                                    changed = true;
+                                }
                                 ui.add_space(24.0);
                             }
                             // 占位月份也要推进 y(按实际画出的高度),
