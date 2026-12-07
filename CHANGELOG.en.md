@@ -4,6 +4,76 @@ All user-visible changes are documented here, newest first.
 中文版见 [CHANGELOG.md](./CHANGELOG.md)；the full feature list is in
 [README.md](./README.md).
 
+## 0.3.2 (2026-12-07)
+
+This release focuses on eliminating the idle spinning of the background index
+service, the pointless CPU burn from thumbnail and face derivation, and UI
+lag on large libraries; it also adds an MCP server entry point.
+
+### Added
+
+**MCP server**
+
+- New `--mcp` entry point (off by default, enabled with `--features mcp`):
+  stdio and loopback HTTP transports; write tools default to dry_run, real
+  execution requires explicitly passing `dry_run=false`.
+
+### Changed
+
+**Index service idle spinning eliminated**
+
+- The freshness loop now yields when idle: 500 ms sleep while idle, 50 ms
+  while processing increments, instead of spinning at full tilt.
+- Added a volume-probe cache (TTL 5 s); the loop no longer enumerates every
+  volume and re-opens them each round.
+- Liveness heartbeat 10 s -> 60 s; diagnostics are throttled to 60 s and no
+  longer print every file name.
+
+**Thumbnail / face derivation runs only when idle**
+
+- New unified idle gate: 2 s startup quiet period + 2 s cooldown after
+  interaction; derivation tasks (thumbnails, faces, OCR) check it before
+  pulling work, so user interaction always wins.
+- Startup rescan, reconciliation, cache relocation and orphan GC now run
+  after the idle gate opens; large libraries no longer auto-start a
+  whole-library face scan on launch (the people page offers a manual start).
+- Bad-file ledger and own-directory filters are pushed into SQL so queues no
+  longer spin; face clustering runs once at the end of a scan and reports
+  batch progress.
+- On a real 140k-row library: CPU over 90 s dropped from 126.8 s to 16.2 s.
+
+**UI lag on large libraries fixed**
+
+- The Folders / Duplicates / Albums views now fetch rows on demand; switching
+  views no longer loads the whole library (on a 140k-row library: folder
+  448->28 ms, duplicates 717->50 ms, albums 451->25 ms).
+- The timeline view loads month by month: the first frame only loads the
+  first month, and nearby months load as you scroll; group headers cover the
+  whole library so placeholders can trigger loading.
+- The tiled view uses render virtualisation + incremental loading;
+  off-screen directories only reserve space.
+- Directory management is consolidated under Tools > Library maintenance,
+  with new "Remove from library" and "Clean up out-of-scope index" actions;
+  removed directories are recorded as never-scan and no longer enter the
+  derivation scope.
+- Stopping / uninstalling the index service now distinguishes "not
+  registered" from "no permission" by error code instead of falsely
+  reporting success.
+
+### Fixed
+
+- Index service CPU pinned at 100% while idle (see "Index service idle
+  spinning eliminated" above).
+- Fixed the event loop sleeping when there is no interaction, which prevented
+  the first-run scan from ever starting.
+- Fixed the GUI not reconciling derived state after a scan, so the thumbnail
+  queue never picked up new rows.
+- Fixed a regression where the timeline only showed the first month; the busy
+  indicator now reads the worker's real busy state.
+- Fixed the thumbnail queue not converging and the full-table scan in
+  background row fetching.
+
+
 ## Unreleased
 
 ### Changed
