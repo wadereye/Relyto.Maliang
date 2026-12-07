@@ -12,8 +12,8 @@ mod editor;
 use editor::{EditorTab, Histogram};
 
 /// 视图模式(视图菜单:最近更新/时间线/人物/标签/文件夹)。
-#[derive(PartialEq, Clone, Copy)]
-enum ViewKind {
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum ViewKind {
     /// 首页虚拟相册「最近更新」:成员有上限、只收已有落盘缩略图的那批。
     Recent,
     Timeline,
@@ -524,6 +524,12 @@ pub struct App {
     store: Arc<Store>,
     rows: Vec<PhotoRow>,
     months: Vec<(String, Vec<usize>, bool)>,
+    /// 时间线视图「只装已加载月份」的开关(默认关)。大图库下 rebuild
+    /// 一次装全库再全量排序,首帧要一秒多;开了之后只装已加载月份的行,
+    /// 其余月份只画分组头,滚到附近再补。
+    lazy_months: bool,
+    /// 已加载月份键(月键或 `""`=未知时间);顺序即时间线顺序。
+    loaded_months: Vec<String>,
     folders: Vec<String>,
     selected_folder: usize,
     view: ViewKind,
@@ -3056,6 +3062,16 @@ impl App {
     const GRANT_BLUE_DARK: egui::Color32 = egui::Color32::from_rgb(0x2C, 0x5F, 0x8A);
 
     pub fn new(cc: &eframe::CreationContext<'_>, store: Arc<Store>) -> Self {
+        Self::with_view(cc, store, None)
+    }
+
+    /// 带初始视图的构造:`--view <名>` 启动参数用(真机测试/调试入口),
+    /// `None` 即默认视图。
+    pub fn with_view(
+        cc: &eframe::CreationContext<'_>,
+        store: Arc<Store>,
+        initial_view: Option<ViewKind>,
+    ) -> Self {
         // 配色:默认灰色,可切蓝黑(设置项 ui_theme,入口在 选项 > 常规)。
         let ui_theme = store
             .get_setting("ui_theme")
@@ -3083,6 +3099,12 @@ impl App {
             .get_setting("show_hidden")
             .map(|v| v == "1")
             .unwrap_or(false);
+        // 时间线分块加载默认开(大图库下首帧不再一次装全库);
+        // 设置项缺省按开,显式写 "0" 才关。
+        let lazy_months = store
+            .get_setting("lazy_months")
+            .map(|v| v != "0")
+            .unwrap_or(true);
         let hidden_dirs = store.hidden_dirs();
         let mut quick_tags = (1..=8)
             .map(|i| timeline::QuickTag {
@@ -3166,9 +3188,10 @@ impl App {
             store,
             rows: Vec::new(),
             months: Vec::new(),
+            loaded_months: Vec::new(),
             folders: Vec::new(),
             selected_folder: 0,
-            view: ViewKind::Recent,
+            view: initial_view.unwrap_or(ViewKind::Recent),
             recent_idxs: Vec::new(),
             recent_date: String::new(),
             recent_dirty: false,
@@ -3398,6 +3421,7 @@ impl App {
             caption_edit: None,
             thumb_captions,
             show_hidden,
+            lazy_months,
             quick_tags,
             hidden_dirs,
             sel_album: None,
@@ -3623,6 +3647,14 @@ impl App {
         // 新接入的相机/手机/可移动盘 → 自动扫描该卷。
         self.device_watch = Some(crate::device::spawn_device_watcher(ctx.clone()));
         self.last_volumes = crate::device::removable_volumes();
+        // 时间线分块加载:启动就在时间线视图时,首帧只装第一个月份,
+        // 不必先全量装一遍再缩回去(那一下全量查询在大库上要近一秒)。
+        if self.lazy_months && self.view == ViewKind::Timeline {
+            let first = timeline::first_month_key(&self.store, self.sort_rev);
+            if let Some(k) = first {
+                self.loaded_months.push(k);
+            }
+        }
         {
             let _t = crate::diag::timer("startup.rebuild");
             self.rebuild();
@@ -5333,6 +5365,22 @@ impl App {
                 .set_setting("show_hidden", if self.show_hidden { "1" } else { "0" });
             self.apply_view_state();
         }
+        // 时间线分块加载:只对时间线视图生效;默认开(大图库下首帧
+        // 不再一次装全库)。关掉即恢复整库一次性加载。
+        if self.view == ViewKind::Timeline {
+            if ui
+                .checkbox(&mut self.lazy_months, t("时间线按月分块加载"))
+                .changed()
+            {
+                let _ = self
+                    .store
+                    .set_setting("lazy_months", if self.lazy_months { "1" } else { "0" });
+                if !self.lazy_months {
+                    self.loaded_months.clear();
+                }
+                self.apply_view_state();
+            }
+        }
         ui.separator();
         for p in PeopleSort::ALL {
             if ui
@@ -5430,15 +5478,28 @@ impl App {
     fn rebuild(&mut self) {
         let diag_on = crate::diag::enabled();
         let t_q = std::time::Instant::now();
+        // 时间线视图且开了分块加载:只装已加载月份的行,其余月份
+        // 只画分组头(见 `ViewKind::Timeline` 渲染分支)。
+        let month_keys: Vec<String> = if self.lazy_months && self.view == ViewKind::Timeline {
+            self.loaded_months.clone()
+        } else {
+            Vec::new()
+        };
         // 排序与过滤都在 SQL 侧完成:rows 即"当前视图该显示的行",
         // UI 层不再拿全表二次排序(大图库下每帧搬全表不可接受)。
-        let rows = timeline::load_query(&self.store, self.sort_by, self.sort_rev, &self.filters)
-            .unwrap_or_default();
+        let rows = timeline::load_query(
+            &self.store,
+            self.sort_by,
+            self.sort_rev,
+            &self.filters,
+            &month_keys,
+        )
+        .unwrap_or_default();
         if diag_on {
             crate::diag::span(
                 "rebuild.query",
                 t_q.elapsed().as_millis(),
-                &format!("rows={}", rows.len()),
+                &format!("rows={} months={}", rows.len(), month_keys.len()),
             );
         }
         let t_rest = std::time::Instant::now();
@@ -5693,6 +5754,10 @@ impl App {
             return;
         }
         self.view = v;
+        // 进时间线视图:分块加载只从第一个月份开始,其余滚到再补。
+        if v == ViewKind::Timeline && self.lazy_months {
+            self.loaded_months.clear();
+        }
         self.nav_open_drawer = Some(drawer_key(v));
         self.page = PageKind::Library;
         self.push_nav();
@@ -17527,12 +17592,17 @@ impl eframe::App for App {
                         }
                     }
                     ViewKind::Timeline => {
+                        // 分块加载:库大时首帧只装第一个月份,其余月份
+                        // 只画分组头占位;滚到附近(带预取带)再补行。
+                        let lazy = self.lazy_months;
                         let months = std::mem::take(&mut self.months);
+                        let mut new_keys: Vec<String> = Vec::new();
+                        let mut changed = false;
+                        let clip = ui.clip_rect();
+                        let band = 600.0f32;
+                        let mut y = ui.cursor().top();
                         for (key, idxs, file_time) in &months {
-                            ui.add_space(6.0);
-                            // 日期分组头(弱化的小标题,不与缩略图抢视线)。
-                            // 标题用中文月份写法 + 张数;网格 id 仍走裸月键,不随语言变。
-                            // 整组都没有 EXIF 时如实写明依据是文件时间,不冒充拍摄时间。
+                            let loaded = !lazy || self.loaded_months.iter().any(|k| k == key);
                             let title = if key.is_empty() {
                                 t("未知时间").to_string()
                             } else {
@@ -17556,10 +17626,36 @@ impl eframe::App for App {
                                 .strong(),
                             );
                             ui.add_space(4.0);
-                            self.photo_grid(ui, &format!("tl-{key}"), idxs);
-                            ui.add_space(12.0);
+                            let head_h = ui.cursor().top() - y;
+                            if loaded {
+                                new_keys.push(key.clone());
+                                self.photo_grid(ui, &format!("tl-{key}"), idxs);
+                            } else if y + head_h + 60.0 >= clip.min.y - band
+                                && y <= clip.max.y + band
+                            {
+                                // 未加载月份滚到预取带附近:本帧补进来。
+                                // 只补到视口下沿为止 —— 一次补一大片等于没分块。
+                                new_keys.push(key.clone());
+                                self.loaded_months.push(key.clone());
+                                changed = true;
+                                self.photo_grid(ui, &format!("tl-{key}"), idxs);
+                            } else {
+                                // 占位:只占一行分组头的高度,不建行。
+                                ui.add_space(24.0);
+                            }
+                            // 占位月份也要推进 y(按实际画出的高度),
+                            // 否则后续月份全按同一个 y 判视口,会一批批
+                            // 提前加载 —— 分块就白做了。
+                            y = ui.cursor().top();
+                            let gap = if loaded { 12.0 } else { 24.0 };
+                            ui.add_space(gap);
+                            y += gap;
                         }
                         self.months = months;
+                        if lazy && changed {
+                            self.rebuild();
+                            ctx.request_repaint();
+                        }
                     }
                     ViewKind::Duplicates => {
                         if self.dups_dirty {

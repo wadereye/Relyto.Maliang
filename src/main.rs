@@ -721,6 +721,23 @@ fn main() -> eframe::Result {
         &format!("photos={} watched={}", store.photo_count(), store.list_watched().len()),
     );
     drop(_t);
+    // `--view <名>`:指定启动视图(真机测试/调试入口)。只认已知的视图名,
+    // 认不出来的按默认视图走,不报错。
+    let initial_view = args
+        .iter()
+        .position(|a| a == "--view")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|v| match v.as_str() {
+            "timeline" => Some(app::ViewKind::Timeline),
+            "recent" => Some(app::ViewKind::Recent),
+            "folder" => Some(app::ViewKind::Folder),
+            "duplicates" => Some(app::ViewKind::Duplicates),
+            "albums" => Some(app::ViewKind::Albums),
+            _ => None,
+        });
+    if initial_view.is_some() {
+        diag::log("startup.view", &format!("initial_view={initial_view:?}"));
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Relyto.Maliang")
@@ -736,7 +753,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let _t = diag::timer("stage.app-new");
-            let mut app = app::App::new(cc, app_store.clone());
+            let mut app = app::App::with_view(cc, app_store.clone(), initial_view);
             app.set_shutdown(app_shutdown.clone());
             drop(_t);
             let _t2 = diag::timer("stage.initial-tasks");

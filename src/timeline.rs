@@ -274,7 +274,7 @@ const PARAM_BASE: usize = 2;
 /// app 侧一律走 `load_query`(视图带排序与过滤),这里只留给测试与历史调用点。
 #[allow(dead_code)]
 pub fn load_all(store: &Store) -> Result<Vec<PhotoRow>> {
-    load_query(store, SortBy::Date, false, &Filters::default())
+    load_query(store, SortBy::Date, false, &Filters::default(), &[])
 }
 
 /// 生成标签色筛选子句,占位符从指定序号开始。
@@ -295,11 +295,16 @@ pub fn tag_color_clause(first: usize, count: usize) -> String {
 /// `photos` 上的列,「只显示人物头像」需要 `faces` 表的 EXISTS,
 /// 大图库下这一步留在 SQL 侧才不必每帧搬全表。
 /// 排序键全部取自表列,SQL 拼串只用固定字面量(不接受外部输入)。
+///
+/// `month_keys`:非空时只装这些月份键的行(时间线分块加载用,
+/// 见 `App::lazy_months`)。月份口径与 [`by_month`] 一致:有 EXIF
+/// 拍摄时间取前 7 位,否则取文件时间的月份;两者都没有的行不受此限。
 pub fn load_query(
     store: &Store,
     sort: SortBy,
     reverse: bool,
     filters: &Filters,
+    month_keys: &[String],
 ) -> Result<Vec<PhotoRow>> {
     // 参数序号发号器:1 号已给相机池名,之后每要一个空位就取下一个号。
     // `?N` 是**序号**不是个数 —— 跳号会让后面所有参数错位,
@@ -355,6 +360,22 @@ pub fn load_query(
         let first = next_param();
         where_sql.push(tag_color_clause(first, filters.tag_colors.len()));
     }
+    // 月份分块:只装已加载月份的行。月份口径与 `by_month` 一致 ——
+    // 有 EXIF 拍摄时间取前 7 位,否则取文件时间的月份(归一到秒再按
+    // 本地时区);名单里含空串时把「两种时间都没有」的行也放进来
+    // (空串只匹配未知时间的行,不匹配有时间的行)。
+    // 名单走 json_each 绑定,与隐藏子树同一套路。
+    if !month_keys.is_empty() {
+        let at = next_param();
+        where_sql.push(format!(
+            "(EXISTS (SELECT 1 FROM json_each(?{at}) AS g WHERE
+                       (g.value = '' AND COALESCE(p.taken_utc,'') = '' AND {MTIME_SQL} <= 0)
+                       OR (g.value <> '' AND p.taken_utc IS NOT NULL AND p.taken_utc <> ''
+                           AND substr(p.taken_utc,1,7) = g.value)
+                       OR (g.value <> '' AND COALESCE(p.taken_utc,'') = '' AND {MTIME_SQL} > 0
+                           AND strftime('%Y-%m', {MTIME_SQL}, 'unixepoch', 'localtime') = g.value)))"
+        ));
+    }
     // 各模式的"自然方向"(反向开关再翻转):日期/更改新在前、大小大在前、名称升序。
     // 日期走 `time_key_sql`:没有 EXIF 的照片按文件时间落在自己该在的那个月,
     // 只有两种时间都没有的(键为 NULL)恒排最后。
@@ -398,7 +419,8 @@ pub fn load_query(
     // 字符串本体在 `string_pool` 里去重存一份(池化列)。
     // LEFT JOIN 保证:未池化的历史行(cam 有值、cam_id 为 NULL)仍能显示。
     let pat = format!("%{}%", like_escape(text));
-    // 参数顺序须与占位符一致:池名 → 隐藏子树名单 → 搜索文本 → 标签色。
+    // 参数顺序须与占位符一致:池名 → 隐藏子树名单 → 搜索文本 → 标签色
+    // → 月份名单。月份名单是最后一个占位符,绑在 `month_keys` 上。
     let hidden_json = db::str_json(&hidden_prefixes);
     let mut args: Vec<String> = vec![CAM_POOL.to_string()];
     if !hidden_prefixes.is_empty() {
@@ -409,6 +431,9 @@ pub fn load_query(
     }
     for color in &filters.tag_colors {
         args.push(color.clone());
+    }
+    if !month_keys.is_empty() {
+        args.push(db::str_json(month_keys));
     }
     let params: Vec<&dyn rusqlite::types::ToSql> = args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
     let rows: Vec<PhotoRow> = store.read(|conn| -> Result<Vec<PhotoRow>> {
@@ -585,6 +610,43 @@ fn mtime_secs(mtime: i64) -> i64 {
     } else {
         mtime
     }
+}
+
+/// 时间线上第一个月份键(按当前排序的第一组):新在前 = 最新月份,
+/// 反向 = 最旧月份。时间线分块加载首帧只装这一组(见 `App::lazy_months`)。
+///
+/// 排序口径与 `load_query` 的 Date 档一致:有 EXIF 拍摄时间优先,
+/// 没有时用文件修改时间兜底;两者都没有的行排最后,不参与首组。
+/// 月份键是定长 `"YYYY-MM"`,字典序即时间序,`MAX/MIN` 就够,不必
+/// 把整个时间键重算一遍再排序。
+pub fn first_month_key(store: &Store, reverse: bool) -> Option<String> {
+    let (_hidden, hidden_prefixes) = store.hidden_clause();
+    let mut where_sql: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    if !hidden_prefixes.is_empty() {
+        args.push(db::str_json(&hidden_prefixes));
+        where_sql.push(
+            "NOT EXISTS (SELECT 1 FROM json_each(?1) AS g WHERE p.parent LIKE g.value ESCAPE '\\')".to_string(),
+        );
+    }
+    let tk = time_key_sql();
+    let month_expr = format!("substr({tk}, 1, 7)");
+    let agg = if reverse { "MIN" } else { "MAX" };
+    let sql = format!(
+        "SELECT {agg}({month_expr}) FROM photos p WHERE {}",
+        if where_sql.is_empty() {
+            "1=1".to_string()
+        } else {
+            where_sql.join(" AND ")
+        }
+    );
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+    store.read(|conn| {
+        conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| r.get(0))
+            .ok()
+            .flatten()
+    })
 }
 
 /// 文件修改时间落的月份桶(`"YYYY-MM"`,本地时区)。
@@ -1618,7 +1680,7 @@ mod tests {
         );
         store.hide_dir("/pic/a").unwrap();
         let ids = |f: &Filters| {
-            load_query(&store, SortBy::Name, false, f)
+            load_query(&store, SortBy::Name, false, f, &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
@@ -1714,7 +1776,7 @@ mod tests {
         let all = vec![starred, faced, movie, geo, plain];
 
         let ids = |f: Filters| -> Vec<i64> {
-            let mut v: Vec<i64> = load_query(&store, SortBy::Name, false, &f)
+            let mut v: Vec<i64> = load_query(&store, SortBy::Name, false, &f, &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
@@ -1811,7 +1873,7 @@ mod tests {
                 text: text.into(),
                 ..Default::default()
             };
-            load_query(&store, SortBy::Name, false, &f)
+            load_query(&store, SortBy::Name, false, &f, &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
@@ -1831,7 +1893,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            load_query(&store, SortBy::Name, false, &f)
+            load_query(&store, SortBy::Name, false, &f, &[])
                 .unwrap()
                 .is_empty(),
             "视频∩DSC 无"
@@ -1862,7 +1924,7 @@ mod tests {
                 tag_colors: colors.iter().map(|c| (*c).to_string()).collect(),
                 ..Default::default()
             };
-            load_query(&store, SortBy::Name, false, &filters)
+            load_query(&store, SortBy::Name, false, &filters, &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
@@ -1904,7 +1966,7 @@ mod tests {
             tag_colors: vec!["red'%".into()],
             ..Default::default()
         };
-        let ids: Vec<i64> = load_query(&store, SortBy::Name, false, &filters)
+        let ids: Vec<i64> = load_query(&store, SortBy::Name, false, &filters, &[])
             .unwrap()
             .into_iter()
             .map(|r| r.id)
@@ -1952,7 +2014,7 @@ mod tests {
         }
         let sort = SortBy::from_key("type").expect("类型排序应可通过设置键载入");
         let ids = |reverse: bool| -> Vec<i64> {
-            load_query(&store, sort, reverse, &Filters::default())
+            load_query(&store, sort, reverse, &Filters::default(), &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
@@ -2006,7 +2068,7 @@ mod tests {
         // 拍摄时间与文件时间都没有。
         insert_photo(&store, "/p/d.jpg", "/p", None, 0, 0, 0, 50, None);
         let order = |sort: SortBy, reverse: bool| -> Vec<String> {
-            load_query(&store, sort, reverse, &Filters::default())
+            load_query(&store, sort, reverse, &Filters::default(), &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.path.rsplit('/').next().unwrap().to_string())
@@ -2076,7 +2138,7 @@ mod tests {
             .execute("UPDATE photos SET rich_state=1 WHERE parent='/p'", [])
             .unwrap();
         let order = |sort: SortBy, reverse: bool| -> Vec<String> {
-            load_query(&store, sort, reverse, &Filters::default())
+            load_query(&store, sort, reverse, &Filters::default(), &[])
                 .unwrap()
                 .into_iter()
                 .map(|r| r.path.rsplit('/').next().unwrap().to_string())
@@ -2128,7 +2190,7 @@ mod tests {
             100,
             None,
         );
-        let rows = load_query(&store, SortBy::Recent, false, &Filters::default()).unwrap();
+        let rows = load_query(&store, SortBy::Recent, false, &Filters::default(), &[]).unwrap();
         let groups = by_folder(&rows);
         assert_eq!(
             groups.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
@@ -2154,7 +2216,7 @@ mod tests {
             100,
             None,
         );
-        let rows2 = load_query(&store, SortBy::Recent, false, &Filters::default()).unwrap();
+        let rows2 = load_query(&store, SortBy::Recent, false, &Filters::default(), &[]).unwrap();
         let g2 = by_folder(&rows2);
         assert_eq!(g2[0].0, "/fb", "parent 空 → 从 path 反推父目录");
     }
@@ -2175,7 +2237,7 @@ mod tests {
         insert_photo(&store, "/t/none.jpg", "/t", None, 0, 0, 0, 1, None);
 
         let cells = |reverse: bool| -> Vec<(String, bool)> {
-            let rows = load_query(&store, SortBy::Date, reverse, &Filters::default()).unwrap();
+            let rows = load_query(&store, SortBy::Date, reverse, &Filters::default(), &[]).unwrap();
             by_month(&rows, reverse)
                 .into_iter()
                 .map(|(k, _, file_time)| (k, file_time))
@@ -2204,7 +2266,7 @@ mod tests {
             "反向:旧月份在前,两种时间都没有的一组仍最后"
         );
 
-        let rows = load_query(&store, SortBy::Date, false, &Filters::default()).unwrap();
+        let rows = load_query(&store, SortBy::Date, false, &Filters::default(), &[]).unwrap();
         let groups = by_month(&rows, false);
         assert_eq!(groups[0].1.len(), 2, "同月的两张归一组");
         assert_eq!(
@@ -2221,6 +2283,56 @@ mod tests {
             groups[4].1,
             vec![rows.iter().position(|r| r.path == "/t/none.jpg").unwrap()],
             "两种时间都没有的单独一组"
+        );
+    }
+
+    /// 月份分块:只装已加载月份的行。名单里含空串时,两种时间都没有的
+    /// 行也放进来;没有 EXIF 的行按文件时间落月,口径与 `by_month` 一致。
+    #[test]
+    fn load_query_month_filter() {
+        let store = Store::open_mem().unwrap();
+        insert_photo(&store, "/t/nov1.jpg", "/t", Some("2026-11-20T00:00:00"), 0, 0, 1, 1, None);
+        insert_photo(&store, "/t/nov2.jpg", "/t", Some("2026-11-03T00:00:00"), 0, 0, 2, 1, None);
+        insert_photo(&store, "/t/oct1.jpg", "/t", Some("2026-10-15T00:00:00"), 0, 0, 3, 1, None);
+        insert_photo(&store, "/t/f1.jpg", "/t", None, 0, 0, 1_792_065_600_000, 1, None);
+        insert_photo(&store, "/t/none.jpg", "/t", None, 0, 0, 0, 1, None);
+
+        let paths = |keys: &[&str]| -> Vec<String> {
+            let ks: Vec<String> = keys.iter().map(|s| s.to_string()).collect();
+            load_query(&store, SortBy::Date, false, &Filters::default(), &ks)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        // 只装 2026-11:两张 EXIF 在 11 月的都进来,其余都不进。
+        assert_eq!(paths(&["2026-11"]), vec!["/t/nov1.jpg", "/t/nov2.jpg"]);
+        // 名单含空串:无 EXIF 无文件时间的行也放进来。
+        let both = paths(&["2026-11", ""]);
+        assert_eq!(both.len(), 3, "空串名单把「未知时间」的行也放进来");
+        assert!(both.contains(&"/t/none.jpg".to_string()));
+        // 名单不含空串:「未知时间」的行不进。
+        assert!(!paths(&["2026-11"]).contains(&"/t/none.jpg".to_string()));
+        // 文件时间兜底落月:2026-10 那组的行能被 "2026-10" 命中。
+        assert!(paths(&["2026-10"]).contains(&"/t/oct1.jpg".to_string()));
+    }
+
+    /// 首组月份:新在前取最新月,反向取最旧月;两种时间都没有的行不参与。
+    #[test]
+    fn first_month_key_picks_first_group() {
+        let store = Store::open_mem().unwrap();
+        insert_photo(&store, "/t/nov.jpg", "/t", Some("2026-11-20T00:00:00"), 0, 0, 1, 1, None);
+        insert_photo(&store, "/t/oct.jpg", "/t", Some("2026-10-15T00:00:00"), 0, 0, 2, 1, None);
+        insert_photo(&store, "/t/none.jpg", "/t", None, 0, 0, 0, 1, None);
+        assert_eq!(
+            first_month_key(&store, false).as_deref(),
+            Some("2026-11"),
+            "新在前:第一组是最新月份"
+        );
+        assert_eq!(
+            first_month_key(&store, true).as_deref(),
+            Some("2026-10"),
+            "反向:第一组是最旧月份"
         );
     }
 

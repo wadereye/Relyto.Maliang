@@ -1802,4 +1802,5 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("已有{p1}在跑,{scope}已排队,结束后自动接着扫", "A {p1} is already running; {scope} is queued and will start when it finishes"),
 ("续扫 {p1} 个已排队的目录", "Resuming {p1} queued folder(s)"),
 ("有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始", "{n} photos have no face recognition yet; the backlog is large, so it is left for manual start on the People page"),
+("时间线按月分块加载", "Load timeline month by month"),
 ];
