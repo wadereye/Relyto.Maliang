@@ -14814,7 +14814,9 @@ impl App {
     }
 
     fn video_close(&mut self) {
-        self.video_player = None;
+        if let Some(mut p) = self.video_player.take() {
+            p.shutdown();
+        }
         self.video_player_id = None;
         self.video_playing = false;
         self.video_tex = None;

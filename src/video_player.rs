@@ -65,21 +65,20 @@ mod imp {
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::StructuredStorage::PropVariantToInt64;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     static MF_INIT: Once = Once::new();
-    static mut MF_OK: bool = false;
+    static MF_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     fn ensure_mf() -> bool {
         MF_INIT.call_once(|| unsafe {
-            // 已由别的组件初始化成 STA 时这里会返回 RPC_E_CHANGED_MODE,
-            // 不影响 MFStartup,忽略返回值即可。
+            // 本函数在 UI 线程调用,COM apartment 由此建立、由 VideoPlayer 释放时配平。
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-            MF_OK = hr.is_ok();
+            MF_OK.store(hr.is_ok(), std::sync::atomic::Ordering::Relaxed);
         });
-        unsafe { MF_OK }
+        MF_OK.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub struct VideoPlayer {
@@ -244,6 +243,17 @@ mod imp {
         /// 音频出错时丢弃音频,退回静音视频。
         pub fn drop_audio(&mut self) {
             self.audio = None;
+        }
+
+        /// 释放前显式停音频客户端并配平 COM(apartment 由 ensure_mf 在 UI 线程建立)。
+        pub fn shutdown(&mut self) {
+            if let Some(a) = self.audio.as_mut() {
+                unsafe {
+                    let _ = a.client.Stop();
+                }
+            }
+            self.audio = None;
+            unsafe { CoUninitialize() };
         }
 
         pub fn seek_secs(&mut self, secs: f64) -> Result<(), String> {
@@ -622,6 +632,7 @@ impl VideoPlayer {
         Ok(())
     }
     pub fn drop_audio(&mut self) {}
+    pub fn shutdown(&mut self) {}
     pub fn seek_secs(&mut self, _secs: f64) -> Result<(), String> {
         Ok(())
     }
