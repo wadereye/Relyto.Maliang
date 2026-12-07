@@ -1,4 +1,4 @@
-use crate::db::Store;
+use crate::db::{self, Store};
 use crate::i18n::t;
 use anyhow::Result;
 use std::collections::HashMap;
@@ -263,6 +263,13 @@ pub fn dup_keys(tags: &[QuickTag]) -> Vec<String> {
 /// 相机型号池名(与 `scan.rs` / `db.rs` 的 intern 调用保持一致)。
 pub const CAM_POOL: &str = "photos_cam";
 
+/// `load_query` 里第一个用户参数的序号。
+///
+/// `?1` 已被相机池名占掉,用户参数从 2 起。隐藏目录的子树名单要绑参数,
+/// 后面文本与标签色的占位符全跟着它挪 —— 写死序号会让整条语句
+/// 在参数个数不符时报错。
+const PARAM_BASE: usize = 2;
+
 /// 全库默认加载(无过滤、按拍摄日期)。
 /// app 侧一律走 `load_query`(视图带排序与过滤),这里只留给测试与历史调用点。
 #[allow(dead_code)]
@@ -294,6 +301,15 @@ pub fn load_query(
     reverse: bool,
     filters: &Filters,
 ) -> Result<Vec<PhotoRow>> {
+    // 参数序号发号器:1 号已给相机池名,之后每要一个空位就取下一个号。
+    // `?N` 是**序号**不是个数 —— 跳号会让后面所有参数错位,
+    // 执行期报「参数个数不符」,而取行的兜底是交空手,视图会静默变空。
+    let mut param_at = PARAM_BASE;
+    let mut next_param = || {
+        let at = param_at;
+        param_at += 1;
+        at
+    };
     let mut where_sql: Vec<String> = Vec::new();
     if filters.starred {
         where_sql.push("p.star > 0".into());
@@ -310,22 +326,33 @@ pub fn load_query(
         where_sql.push("p.lat IS NOT NULL AND p.lon IS NOT NULL".into());
     }
     // 隐藏目录是「少显示」而非过滤开关,不进 as_setting/is_none。
-    if !filters.show_hidden {
-        where_sql.push(crate::db::HIDDEN_DIR_CLAUSE.into());
-    }
+    // 子树那一档要绑名单,占一个号。
+    let hidden_prefixes: Vec<String> = if filters.show_hidden {
+        Vec::new()
+    } else {
+        let (clause, prefixes) = store.hidden_clause();
+        if prefixes.is_empty() {
+            where_sql.push(clause);
+            Vec::new()
+        } else {
+            let at = next_param();
+            where_sql.push(clause.replace('?', &format!("?{at}")));
+            prefixes
+        }
+    };
     // 搜索框文本:命中路径、标题或标签名任一即可(库内搜索范围)。
     let text = filters.text.trim();
     let has_text = !text.is_empty();
     if has_text {
-        where_sql.push(
-            "(p.path LIKE ?2 ESCAPE '\\' OR COALESCE(p.caption,'') LIKE ?2 ESCAPE '\\'
+        let at = next_param();
+        where_sql.push(format!(
+            "(p.path LIKE ?{at} ESCAPE '\\' OR COALESCE(p.caption,'') LIKE ?{at} ESCAPE '\\'
               OR EXISTS (SELECT 1 FROM photo_tags pt JOIN tags t ON t.id = pt.tag_id
-                         WHERE pt.photo_id = p.id AND t.name LIKE ?2 ESCAPE '\\'))"
-                .into(),
-        );
+                         WHERE pt.photo_id = p.id AND t.name LIKE ?{at} ESCAPE '\\'))"
+        ));
     }
     if !filters.tag_colors.is_empty() {
-        let first = if has_text { 3 } else { 2 };
+        let first = next_param();
         where_sql.push(tag_color_clause(first, filters.tag_colors.len()));
     }
     // 各模式的"自然方向"(反向开关再翻转):日期/更改新在前、大小大在前、名称升序。
@@ -371,18 +398,23 @@ pub fn load_query(
     // 字符串本体在 `string_pool` 里去重存一份(池化列)。
     // LEFT JOIN 保证:未池化的历史行(cam 有值、cam_id 为 NULL)仍能显示。
     let pat = format!("%{}%", like_escape(text));
-    // 参数顺序须与文本和标签色子句的占位符一致。
-    let mut args: Vec<&dyn rusqlite::types::ToSql> = vec![&CAM_POOL];
+    // 参数顺序须与占位符一致:池名 → 隐藏子树名单 → 搜索文本 → 标签色。
+    let hidden_json = db::str_json(&hidden_prefixes);
+    let mut args: Vec<String> = vec![CAM_POOL.to_string()];
+    if !hidden_prefixes.is_empty() {
+        args.push(hidden_json);
+    }
     if has_text {
-        args.push(&pat);
+        args.push(pat);
     }
     for color in &filters.tag_colors {
-        args.push(color);
+        args.push(color.clone());
     }
+    let params: Vec<&dyn rusqlite::types::ToSql> = args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
     let rows: Vec<PhotoRow> = store.read(|conn| -> Result<Vec<PhotoRow>> {
         let mut st = conn.prepare(&sql)?;
         let rows: Vec<PhotoRow> = st
-            .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
                 Ok(PhotoRow {
                     id: r.get(0)?,
                     path: r.get(1)?,
@@ -410,23 +442,11 @@ pub fn load_query(
     Ok(rows)
 }
 
-/// `parent` 是否落在某个监听根之内(整级匹配,大小写不敏感)。
-/// Windows 与 POSIX 分隔符都归一成反斜杠,避免把 `Pictures2` 当成 `Pictures`。
-fn under_root(parent: &str, root: &str) -> bool {
-    let p = parent.replace('/', "\\");
-    let p = p.to_ascii_uppercase();
-    let r = root
-        .trim_end_matches(['\\', '/'])
-        .replace('/', "\\")
-        .to_ascii_uppercase();
-    p == r || p.starts_with(&format!("{r}\\"))
-}
-
 /// 首页「最近更新」的成员 id:数量有上限的虚拟相册,而不是把全库按时间
 /// 铺一遍(与星标、已发邮件同族,成员随扫描
 /// 增量维护,启动直接读已落盘的缩略图库)。
 ///
-/// 两条入组门槛:
+/// 三条入组门槛,全部是 SQL 谓词(每帧取行不在 Rust 侧逐行判目录):
 /// 1. **该档缩略图已经落盘**(`thumb_ok=1`) —— 磁盘上还没图的一律不进
 ///    相册,首屏因此不会出现「等派生」的灰格子。派生状态不设门槛:
 ///    有缓存就该显示,跟它在不在批量派生计划里无关。
@@ -434,28 +454,70 @@ fn under_root(parent: &str, root: &str) -> bool {
 ///    一起收进库)。全盘索引会把构建产物、开发资源图标、临时夹具一起收进库,
 ///    它们的 mtime 永远最新,不圈范围就会把首页铺满非素材。
 ///    `roots` 为空表示用户还没登记任何目录,此时退回不限范围。
+/// 3. **不在用户明确不要的子树里** —— 隐藏目录与移出过的目录,监听根
+///    罩得住也排掉。两份名单各绑一个参数,口径同 `load_query`。
 ///
 /// 排序键与「按最近更改」共用同一份 mtime 归一表达式。
 pub fn load_recent(store: &Store, roots: &[String], limit: usize) -> Result<Vec<i64>> {
+    // 参数序号从 1 起,发号器保证不跳号(`?N` 是序号不是个数)。
+    let mut param_at = 1usize;
+    let mut next_param = || {
+        let at = param_at;
+        param_at += 1;
+        at
+    };
+    let mut params: Vec<String> = Vec::new();
+    let (hidden, hidden_prefixes) = store.hidden_clause();
+    let mut where_sql = vec!["p.thumb_ok = 1".to_string(), hidden];
+    if !hidden_prefixes.is_empty() {
+        let at = next_param();
+        params.push(db::str_json(&hidden_prefixes));
+        where_sql.push(format!(
+            "NOT EXISTS (SELECT 1 FROM json_each(?{at}) AS g WHERE p.parent LIKE g.value ESCAPE '\\')"
+        ));
+    }
+    if !roots.is_empty() {
+        // 监听根按「直属或落在子树里」两档命中,口径同派生作用域
+        // (整级前缀 + 大小写不敏感)。序号一律走发号器 —— `params` 里
+        // 还混着 json 数组绑定,拿它的长度当序号会错位。
+        let ors: Vec<String> = roots
+            .iter()
+            .filter(|d| !d.trim().is_empty())
+            .map(|d| {
+                let (eq, sub) = db::dir_like(d);
+                let eq_at = next_param();
+                let sub_at = next_param();
+                params.push(eq);
+                params.push(sub);
+                format!("(p.parent LIKE ?{eq_at} ESCAPE '\\' OR p.parent LIKE ?{sub_at} ESCAPE '\\')")
+            })
+            .collect();
+        if !ors.is_empty() {
+            where_sql.push(format!("({})", ors.join(" OR ")));
+        }
+    }
+    let never = store.never_prefixes();
+    if !never.is_empty() {
+        let at = next_param();
+        params.push(db::str_json(&never));
+        where_sql.push(format!(
+            "NOT EXISTS (SELECT 1 FROM json_each(?{at}) AS g WHERE p.parent LIKE g.value ESCAPE '\\')"
+        ));
+    }
     let sql = format!(
-        "SELECT p.id, p.parent FROM photos p
-         WHERE p.thumb_ok = 1 AND {}
-         ORDER BY {MTIME_SQL} DESC, p.id DESC",
-        crate::db::HIDDEN_DIR_CLAUSE
+        "SELECT p.id FROM photos p
+         WHERE {}
+         ORDER BY {MTIME_SQL} DESC, p.id DESC
+         LIMIT {limit}",
+        where_sql.join(" AND ")
     );
     store.read(|conn| -> Result<Vec<i64>> {
         let mut st = conn.prepare(&sql)?;
         let mut ids = Vec::with_capacity(limit);
-        let mut it = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut it =
+            st.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))?;
         while let Some(row) = it.next() {
-            let (id, parent) = row?;
-            let in_scope = roots.is_empty() || roots.iter().any(|r| under_root(&parent, r));
-            if in_scope {
-                ids.push(id);
-                if ids.len() >= limit {
-                    break;
-                }
-            }
+            ids.push(row?);
         }
         Ok(ids)
     })
@@ -1029,25 +1091,6 @@ pub fn remove_photos(store: &Store, ids: &[i64]) -> Result<()> {
     Ok(())
 }
 
-/// 移除某文件夹(含子文件夹)下所有照片的索引行;返回移除条数。
-/// 只删索引,绝不碰磁盘文件(文件夹管理器 > 从图库移除)。
-pub fn remove_photos_under(store: &Store, folder: &str) -> Result<usize> {
-    let prefix = folder.trim_end_matches(['\\', '/']);
-    let ids: Vec<i64> = store.read(|conn| -> Result<Vec<i64>> {
-        let mut st = conn.prepare("SELECT id FROM photos WHERE path LIKE ?1 ESCAPE '\\'")?;
-        let rows = st.query_map(
-            rusqlite::params![format!("{}%", like_escape(prefix))],
-            |r| r.get::<_, i64>(0),
-        )?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
-    })?;
-    let n = ids.len();
-    if n > 0 {
-        remove_photos(store, &ids)?;
-    }
-    Ok(n)
-}
-
 /// LIKE 通配符转义(与 db.rs 同规则;路径名里的 %/_ 不当模式符)。
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -1266,7 +1309,7 @@ mod tests {
 
     /// 按文件夹移除索引(含子文件夹),别的文件夹不受影响。
     #[test]
-    fn remove_photos_under_folder() {
+    fn remove_dir_subtree_takes_whole_branch() {
         let store = Store::open_mem().unwrap();
         let c = store.test_conn();
         c.execute(
@@ -1285,7 +1328,7 @@ mod tests {
         )
         .unwrap();
         drop(c);
-        let n = remove_photos_under(&store, "/d").unwrap();
+        let n = store.remove_dir_subtree("/d").unwrap();
         assert_eq!(n, 2, "应移除 /d 与 /d/sub 两张");
         let left = load_all(&store).unwrap();
         assert_eq!(left.len(), 1);
@@ -2226,5 +2269,72 @@ mod tests {
         };
         assert_eq!(with_text.as_setting(), "1010");
         assert_eq!(Filters::from_setting("1010"), f);
+    }
+
+    /// 造一条「最近更新」候选行:`thumb_ok` 决定是否入组。
+    fn insert_recent(store: &Store, path: &str, parent: &str, mtime: i64, thumb_ok: i32) -> i64 {
+        let c = store.test_conn();
+        c.execute(
+            "INSERT INTO photos(path,parent,mtime,size,thumb_ok) VALUES(?1,?2,?3,0,?4)",
+            rusqlite::params![path, parent, mtime, thumb_ok],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    /// 最近更新:监听根、隐藏目录、移出的子树都在 SQL 侧命中,
+    /// 不靠取回全表再在 Rust 里逐行判目录。
+    ///
+    /// 路径一律用反斜杠写法 —— 与库内真实数据一致,也才会走到
+    /// 「分隔符按路径自身写法挑」的那一档。
+    #[test]
+    fn load_recent_pushes_scope_to_sql() {
+        let store = Store::open_mem().unwrap();
+        let in_root = insert_recent(&store, "D:\\p\\a.jpg", "D:\\p", 300, 1);
+        let in_sub = insert_recent(&store, "D:\\p\\sub\\b.jpg", "D:\\p\\sub", 400, 1);
+        let sibling = insert_recent(&store, "D:\\pv\\c.jpg", "D:\\pv", 500, 1);
+        let no_thumb = insert_recent(&store, "D:\\p\\d.jpg", "D:\\p", 600, 0);
+        // 同名更长的目录不该被 `D:\pictures` 罩住。
+        let longer = insert_recent(&store, "D:\\pictures2\\g.jpg", "D:\\pictures2", 700, 1);
+        store.hide_dir("D:\\p\\x").unwrap();
+        let hidden = insert_recent(&store, "D:\\p\\x\\f.jpg", "D:\\p\\x", 800, 1);
+        let deep_hidden = insert_recent(&store, "D:\\p\\x\\y\\z.jpg", "D:\\p\\x\\y", 900, 1);
+
+        let roots = vec!["D:\\p".to_string(), "D:\\pictures".to_string()];
+        let ids = load_recent(&store, &roots, 100).unwrap();
+        // `D:\pv` 不在任何一个根里;`D:\pictures2` 也不被 `D:\pictures` 罩住。
+        assert_eq!(
+            ids,
+            vec![in_sub, in_root],
+            "整级命中:只有落在监听根里的进,没缓存的不进"
+        );
+        assert!(!ids.contains(&sibling), "根外的目录不进");
+        assert!(!ids.contains(&no_thumb), "thumb_ok=0 不入组");
+        assert!(!ids.contains(&hidden), "隐藏目录本身不进");
+        assert!(!ids.contains(&deep_hidden), "隐藏目录的子目录也不进");
+        assert!(!ids.contains(&longer), "同名更长的目录不被误伤");
+
+        // roots 为空 = 还没登记任何目录,退回不限范围(隐藏目录仍排掉)。
+        let all = load_recent(&store, &[], 100).unwrap();
+        assert!(all.contains(&in_root) && all.contains(&sibling));
+        assert!(!all.contains(&hidden) && !all.contains(&deep_hidden));
+
+        // 用户移出过的子树:监听根罩得住也排掉。
+        // 整级前缀是「目录 + 分隔符 + %」,`D:\p\sub` 下面无论多深都罩到;
+        // 而 parent 正好是 `D:\p\sub` 自己那一行不归它管 —— 那归账本判定。
+        let deep = insert_recent(&store, "D:\\p\\sub\\deep\\c.jpg", "D:\\p\\sub\\deep", 950, 1);
+        let deeper = insert_recent(&store, "D:\\p\\sub\\deep\\x\\f.jpg", "D:\\p\\sub\\deep\\x", 970, 1);
+        store
+            .mark_dir_never("D:\\p\\sub", crate::db::SRC_REMOVE)
+            .unwrap();
+        let kept = load_recent(&store, &roots, 100).unwrap();
+        assert!(!kept.contains(&deep), "移出过的子树不再进首页");
+        assert!(!kept.contains(&deeper), "再深一层也罩到");
+        assert!(kept.contains(&in_sub), "标到的那一层自己还在");
+        assert_eq!(kept, vec![in_sub, in_root]);
+
+        // limit 在 SQL 里生效:mtime 最新的优先。
+        let top = load_recent(&store, &roots, 1).unwrap();
+        assert_eq!(top, vec![in_sub], "只取前一条,仍是新在前");
     }
 }

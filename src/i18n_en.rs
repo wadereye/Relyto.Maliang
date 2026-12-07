@@ -691,7 +691,6 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("已清理 {p1} 条缺失文件的索引", "Cleaned index entries for {p1} missing files"),
 ("已清除效果", "Effects cleared"),
 ("已从相簿移除「{name}」", "Removed from album \"{name}\""),
-("已移除 {folder} 下 {n} 张索引(未删除磁盘文件)", "Removed {n} index entries under {folder} (no disk files deleted)"),
 ("已移除排除目录「{name}」", "Excluded folder \"{name}\" removed"),
 ("已移除索引服务:全盘快查关闭,发现与保鲜走逐目录扫描。", "Index service removed: instant search off; discovery and freshness fall back to per-folder scanning."),
 ("已粘贴效果到 {n} 张照片", "Effects pasted to {n} photos"),
@@ -1798,4 +1797,9 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("拼片失败: {e}", "Movie failed: {e}"),
 ("正在拼片… {pct}%", "Making movie… {pct}%"),
 ("{done}/{total} 帧", "{done}/{total} frames"),
+("正在从图库移除 {folder} …", "Removing {folder} from the library…"),
+("已移除 {folder} 下 {n} 张索引,该文件夹不再纳入图库(未删除磁盘文件)", "Removed {n} index entries under {folder}; the folder is no longer in the library (no disk files deleted)"),
+("已有{p1}在跑,{scope}已排队,结束后自动接着扫", "A {p1} is already running; {scope} is queued and will start when it finishes"),
+("续扫 {p1} 个已排队的目录", "Resuming {p1} queued folder(s)"),
+("有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始", "{n} photos have no face recognition yet; the backlog is large, so it is left for manual start on the People page"),
 ];

@@ -26,8 +26,21 @@ use std::time::{Duration, Instant};
 type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 
 /// 取写连接:锁中毒也照跑,并丢掉 panic 留下的半截事务,别让后续写全悬在里面。
+///
+/// 在飞的写不会走到这儿:写口全程持锁,别人挤不进来。所以这里看到的未收干净
+/// 事务只可能是 panic 落的。借连接做旁路查询的**不要**走这里(见
+/// [`Store::test_conn`])。
 fn lock_writer(w: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    // 等锁耗时超过这条线就说明有人在拿写连接当读用(UI 会被拖住)。
+    let diag_on = crate::diag::enabled();
+    let t = Instant::now();
     let conn = w.lock().unwrap_or_else(|e| e.into_inner());
+    if diag_on {
+        let ms = t.elapsed().as_millis();
+        if ms >= 50 {
+            crate::diag::span("db.lock-wait", ms, "写锁等待偏长");
+        }
+    }
     if !conn.is_autocommit() {
         let _ = conn.execute_batch("ROLLBACK;");
     }
@@ -651,21 +664,24 @@ pub fn cache_dir() -> PathBuf {
 /// 所以候选数据目录先经 [`relocated_data_dir`] 换算,换算不出来的
 /// (仍落在默认位置)才直接用数据目录。
 ///
-/// `MALIANG_DATA_DIR` 只在测试里参与:测试把数据目录指到临时目录,那条路径
-/// 同样可能落在照片盘上,得一并排掉;真实进程没有这个开关,不能让它决定
-/// 排除表 —— 否则外部随手设一个变量就能改变取行口径。
+/// 测试形态多认一条 `MALIANG_DATA_DIR`(见下),产品形态只认上面那些。
 pub fn own_cache_dirs() -> Vec<PathBuf> {
-    let sys = system_cache_dir();
-    let dflt = default_data_dir();
-    let mut out = own_cache_dirs_inner(&sys, &dflt);
+    #[cfg(not(test))]
+    return own_cache_dirs_inner(&system_cache_dir(), &default_data_dir());
+    // `MALIANG_DATA_DIR` 只在测试里参与:测试把数据目录指到临时目录,那条路径
+    // 同样可能落在照片盘上,得一并排掉。真实进程没有这个开关,不能让它决定
+    // 排除表 —— 否则外部随手设一个变量就能改变取行口径。
     #[cfg(test)]
-    if let Some(v) = std::env::var_os("MALIANG_DATA_DIR") {
-        let p = PathBuf::from(v);
-        if !out.contains(&p) {
-            out.push(p);
+    {
+        let mut out = own_cache_dirs_inner(&system_cache_dir(), &default_data_dir());
+        if let Some(v) = std::env::var_os("MALIANG_DATA_DIR") {
+            let p = PathBuf::from(v);
+            if !out.contains(&p) {
+                out.push(p);
+            }
         }
+        out
     }
-    out
 }
 
 fn own_cache_dirs_inner(sys: &Path, dflt: &Path) -> Vec<PathBuf> {
@@ -1073,11 +1089,13 @@ CREATE TABLE IF NOT EXISTS bad_media (
     since  INTEGER NOT NULL             -- Unix 毫秒
 );
 -- 目录隐藏台账:整棵子树不进视图(扫描侧一并跳过)。
--- like_bs/like_sl 写入时按两种分隔符各存一份转义前缀,查询侧只引用列名。
+-- 只存目录本身:子树前缀在查询侧由 `Store::hidden_prefixes` 现算并绑定 ——
+-- 存成列的话,SQLite 不会拿列值去折叠大小写。
+-- like_bs/like_sl 是历史列:旧库里有值,新库不再写,所以可空。
 CREATE TABLE IF NOT EXISTS dir_hidden (
     path    TEXT PRIMARY KEY,
-    like_bs TEXT NOT NULL,
-    like_sl TEXT NOT NULL,
+    like_bs TEXT,
+    like_sl TEXT,
     ts      INTEGER NOT NULL DEFAULT 0
 );
 -- 邮件分享联系人:地址小写入库作唯一键,展示名另存。
@@ -1297,6 +1315,11 @@ pub const INTENT_DEFAULT_ROOT: &str = "default_root";
 pub const INTENT_IMPORTED: &str = "imported";
 /// `dir_intent.state`:在树/网格里点开过(点击懒加载)。
 pub const INTENT_CLICKED: &str = "clicked";
+/// `dir_intent.state`:用户明确不要这个目录 —— 不在它下面派生,也不重新纳进来。
+///
+/// 判定走最长前缀命中,所以它盖得过祖先目录的纳入;`imported` / `clicked`
+/// 是显式表态,能把它覆盖回来。
+pub const INTENT_NEVER: &str = "never";
 
 /// `dir_intent.source`:首次启动的范围对话框。
 pub const SRC_INITIAL_DIALOG: &str = "initial_scan_dialog";
@@ -1304,6 +1327,8 @@ pub const SRC_INITIAL_DIALOG: &str = "initial_scan_dialog";
 pub const SRC_IMPORT: &str = "import";
 /// `dir_intent.source`:点击展开。
 pub const SRC_CLICK: &str = "click";
+/// `dir_intent.source`:用户在文件夹管理器里移出了图库(表达「别再纳入」)。
+pub const SRC_REMOVE: &str = "remove";
 /// 历史账本里出现过的来源值:滚动时上屏过。现在滚动只按张放行、不再写
 /// 目录账本,但旧库里还留着这个字符串,读账本时要认得它。
 #[allow(dead_code)]
@@ -1397,10 +1422,12 @@ pub fn dir_under(child: &str, base: &str) -> bool {
     cb.len() > bb.len() && cb.starts_with(bb) && cb[bb.len()] == b'/'
 }
 
-/// 视图侧屏蔽隐藏子树的谓词:只引用列名,不把路径拼进 SQL。
+/// 视图侧屏蔽「就是那个目录」的谓词:只引用列名,不把路径拼进 SQL。
+///
+/// 走 `dir_hidden.path` 等值 —— 主键索引,一次 SEARCH 定位。子目录那一档
+/// 不在这里:见 [`Store::hidden_clause`]。
 pub const HIDDEN_DIR_CLAUSE: &str = "NOT EXISTS (SELECT 1 FROM dir_hidden h \
-     WHERE p.parent = h.path OR p.parent LIKE h.like_bs ESCAPE '\\' \
-     OR p.parent LIKE h.like_sl ESCAPE '\\')";
+     WHERE p.parent = h.path)";
 
 /// 备份目标路径:源路径的目录结构原样镜像到 `dest_root` 下(不压平)。
 /// Windows 的盘符/UNC 作为顶层一档,避免多盘同名互盖。
@@ -1464,14 +1491,6 @@ pub fn backup_pending_diff(
     out
 }
 
-/// 目录子树的 LIKE 前缀:转义后的目录 + 一个分隔符 + `%`。
-fn like_prefix(dir: &str, sep: char) -> String {
-    let mut s = like_escape(dir);
-    s.push('\\');
-    s.push(sep);
-    s.push('%');
-    s
-}
 
 /// 从任意路径取卷根(`D:\Photos\a.jpg` → `Some("D:\\")`);无盘符前缀返回 None。
 pub fn volume_of(p: &str) -> Option<String> {
@@ -1493,28 +1512,36 @@ pub fn volume_of(p: &str) -> Option<String> {
 /// Shell API,两边的大小写不保证一致。
 #[derive(Debug, Default, Clone)]
 pub struct ScopeMap {
-    /// 归一化大写路径 → (state, source)。source 也要带上:软排除层让不让路,
-    /// 只看「这条账本是不是用户亲手导入的」(方案 ④)。
-    by_upper: HashMap<String, (String, String)>,
+    /// 归一化大写路径 → ((state, source), 整条账本)。
+    /// source 要带上:软排除层让不让路,只看「这条账本是不是用户亲手导入的」。
+    by_upper: HashMap<String, ((String, String), DirIntent)>,
 }
 
 impl ScopeMap {
     pub fn load(store: &Store) -> Self {
-        let rows: Vec<(String, String, String)> = store.read(|conn| {
-            let mut st = match conn.prepare("SELECT path,state,source FROM dir_intent") {
+        let rows: Vec<DirIntent> = store.read(|conn| {
+            let mut st = match conn.prepare(
+                "SELECT path,volume,frn,state,source,since_usn,needs_refresh FROM dir_intent",
+            ) {
                 Ok(s) => s,
                 Err(_) => return Vec::new(),
             };
             st.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    // source 允许为空(历史行/手工写账),空串按「非亲手导入」处理。
-                    r.get::<_, Option<String>>(2)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default(),
-                ))
+                // source 允许为空(历史行/手工写账),空串按「非亲手导入」处理。
+                let src = r
+                    .get::<_, Option<String>>(4)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Ok(DirIntent {
+                    path: r.get(0)?,
+                    volume: r.get(1)?,
+                    frn: r.get(2)?,
+                    state: r.get(3)?,
+                    source: src,
+                    since_usn: r.get(5)?,
+                    needs_refresh: r.get::<_, i64>(6)? != 0,
+                })
             })
             .ok()
             .map(|it| it.filter_map(|r| r.ok()).collect())
@@ -1523,7 +1550,10 @@ impl ScopeMap {
         ScopeMap {
             by_upper: rows
                 .into_iter()
-                .map(|(p, s, src)| (norm_dir(&p).to_ascii_uppercase(), (s, src)))
+                .map(|d| {
+                    let key = (d.state.clone(), d.source.clone());
+                    (norm_dir(&d.path).to_ascii_uppercase(), (key, d))
+                })
                 .collect(),
         }
     }
@@ -1534,8 +1564,8 @@ impl ScopeMap {
         self.by_upper.is_empty()
     }
 
-    /// 覆盖该目录的最深那条账本(state + source);一条都不覆盖时 None。
-    fn entry_of(&self, dir: &str) -> Option<&(String, String)> {
+    /// 覆盖该目录的最深那条账本;一条都不覆盖时 None。
+    fn entry_of(&self, dir: &str) -> Option<&((String, String), DirIntent)> {
         if self.by_upper.is_empty() {
             return None;
         }
@@ -1575,7 +1605,30 @@ impl ScopeMap {
 
     /// 覆盖该目录的最深那条账本的状态;一条都不覆盖时 None(= 未纳入)。
     pub fn state_of(&self, dir: &str) -> Option<&str> {
-        self.entry_of(dir).map(|(s, _)| s.as_str())
+        self.entry_of(dir).map(|((s, _), _)| s.as_str())
+    }
+
+    /// 覆盖该目录的最深那条账本(整行);一条都不覆盖时 None。
+    ///
+    /// 单点读账本走这里 —— 口径必须与 [`ScopeMap::includes`] 一致,否则
+    /// 「本级没落账、祖先落了」的目录会被判成没纳入。
+    pub fn intent_of(&self, dir: &str) -> Option<&DirIntent> {
+        self.entry_of(dir).map(|(_, d)| d)
+    }
+
+    /// 整本账的快照(按路径排序,界面列目录用)。
+    pub fn all(&self) -> Vec<DirIntent> {
+        let mut v: Vec<DirIntent> = self.by_upper.values().map(|(_, d)| d.clone()).collect();
+        v.sort_by(|a, b| a.path.cmp(&b.path));
+        v
+    }
+
+    /// 一次判定多个目录:整本账读一次就够。
+    ///
+    /// 界面列目录时逐个查会把全表读放大成 N 次(N = 列出的目录数),
+    /// 批量入口就是为了避免这个。
+    pub fn includes_many(&self, dirs: &[String]) -> Vec<bool> {
+        dirs.iter().map(|d| self.includes(d)).collect()
     }
 
     /// 该目录(或被它覆盖的祖先)是否在派生作用域内。
@@ -1589,7 +1642,10 @@ impl ScopeMap {
     /// 滚动/点击自动记的(`click` / `visible`)都不算 —— 那正是
     /// 「滚到过不等于要派生」要挡的场景。
     pub fn explicit_import(&self, dir: &str) -> bool {
-        matches!(self.entry_of(dir), Some((s, src)) if intent_included(s) && src == SRC_IMPORT)
+        matches!(
+            self.entry_of(dir),
+            Some(((s, src), _)) if intent_included(s) && src == SRC_IMPORT
+        )
     }
 }
 
@@ -2108,9 +2164,13 @@ impl Store {
     }
 
     /// 测试夹具专用:借写连接直接造数据/验证(生产代码一律走网关)。
+    ///
+    /// 不走 [`lock_writer`]:夹具是在写口之外借连接,那边会把未收干净的
+    /// 事务当 panic 残骸回滚掉 —— 在这儿借的人只是想看一眼库,不该顺手
+    /// 把别人的写在飞事务掀了。
     #[cfg(test)]
     pub(crate) fn test_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        lock_writer(&self.writer)
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn upsert_watched(&self, p: &Path) -> Result<()> {
@@ -2242,19 +2302,16 @@ impl Store {
         })
     }
 
-    /// 用户主动导入的目录(dir_intent state=imported)。
+    /// 用户主动导入、且当前仍被纳入的目录(state=imported)。
+    ///
+    /// 判定走最长前缀命中:祖先目录被移出图库落过 `never` 时,这条不再列出。
     pub fn imported_dirs(&self) -> Vec<PathBuf> {
-        self.read(|conn| {
-            let mut st = match conn
-                .prepare("SELECT path FROM dir_intent WHERE state='imported' ORDER BY path")
-            {
-                Ok(s) => s,
-                Err(_) => return Vec::new(),
-            };
-            st.query_map([], |r| r.get::<_, String>(0))
-                .map(|rows| rows.filter_map(|r| r.ok()).map(PathBuf::from).collect())
-                .unwrap_or_default()
-        })
+        ScopeMap::load(self)
+            .all()
+            .into_iter()
+            .filter(|d| d.state == INTENT_IMPORTED)
+            .map(|d| PathBuf::from(d.path))
+            .collect()
     }
 
     /// 读设置项(人脸算法版本等)。走进程内缓存,未命中才查库。
@@ -2748,6 +2805,14 @@ impl Store {
         Ok(())
     }
 
+    /// 库里的照片总行数(诊断与状态文案用)。
+    pub fn photo_count(&self) -> i64 {
+        self.read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+                .unwrap_or(0)
+        })
+    }
+
     /// 监听文件夹列表(预留:文件夹监视功能)。
     #[allow(dead_code)]
     pub fn list_watched(&self) -> Vec<PathBuf> {
@@ -3197,14 +3262,29 @@ impl Store {
         Ok(total)
     }
 
-    /// 事务内清掉 purge_ids 里的照片及全部引用行(不写变更日志)。
-    fn delete_purge_ids_tx(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    /// 事务内清掉 purge_ids 里的照片及全部引用行。
+    ///
+    /// `log` 为真时顺带往变更日志写 `removed`(用户主动移除走这条);
+    /// 清从未属于图库的行不写,见 [`Store::delete_rows_quiet`]。
+    fn delete_purge_ids_tx(tx: &rusqlite::Transaction<'_>, log: bool) -> Result<()> {
         // FTS 是外部内容表,删正文前要按原分词发一次 delete。
         let _ = tx.execute_batch(
             "INSERT INTO ocr_fts(ocr_fts, rowid, seg)
                SELECT 'delete', d.photo_id, d.seg FROM ocr_docs d
                 WHERE d.photo_id IN (SELECT id FROM purge_ids);",
         );
+        if log {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let _ = tx.execute(
+                "INSERT INTO changes(ts,path,action,photo_id)
+                 SELECT ?1, p.path, 'removed', p.id FROM photos p
+                  WHERE p.id IN (SELECT id FROM purge_ids)",
+                rusqlite::params![ts],
+            );
+        }
         tx.execute_batch(
             "DELETE FROM photo_tags     WHERE photo_id IN (SELECT id FROM purge_ids);
              DELETE FROM face_templates WHERE face_id IN
@@ -3232,6 +3312,11 @@ impl Store {
     /// 引用表逐条清:SQLite 外键级联默认关闭,只删 `photos` 会留下孤儿行,
     /// rowid 复用后孤儿会错挂到新照片上(口径同 [`Store::delete_photo_rows`])。
     fn delete_rows_quiet(&self, ids: Vec<i64>) -> Result<usize> {
+        self.purge_rows(ids, false)
+    }
+
+    /// 删一批行并清掉它们的盘上缓存;`log` 决定是否写变更日志。
+    fn purge_rows(&self, ids: Vec<i64>, log: bool) -> Result<usize> {
         const CHUNK: usize = 20_000;
         let mut total = 0usize;
         for part in ids.chunks(CHUNK) {
@@ -3250,7 +3335,7 @@ impl Store {
                         st.execute(rusqlite::params![id])?;
                     }
                 }
-                Self::delete_purge_ids_tx(&tx)?;
+                Self::delete_purge_ids_tx(&tx, log)?;
                 let n = part.len();
                 tx.commit()?;
                 Ok::<usize, anyhow::Error>(n)
@@ -3262,6 +3347,30 @@ impl Store {
             }
         }
         Ok(total)
+    }
+
+    /// 把「目录子树」整棵移出图库:删该目录下所有索引行 + 全部引用行 + 盘上缓存,
+    /// 返回移除条数。**只删索引,绝不碰磁盘文件。**
+    ///
+    /// 整棵子树一次事务删完,不逐行清表 —— 几万张的目录逐张删会把 UI 卡住,
+    /// 写连接也会被独占很久。命中口径与派生门一致:整级前缀,大小写不敏感
+    /// (`/d` 罩得住 `/d/sub`,但罩不住 `/data`)。
+    pub fn remove_dir_subtree(&self, dir: &str) -> Result<usize> {
+        let ids: Vec<i64> = self.read(|conn| -> Result<Vec<i64>> {
+            let (eq, sub) = dir_like(dir);
+            let mut st = conn.prepare(
+                "SELECT id FROM photos
+                  WHERE parent=?1 COLLATE NOCASE OR parent LIKE ?2 ESCAPE '\\'",
+            )?;
+            let rows = st.query_map(rusqlite::params![eq, sub], |r| r.get::<_, i64>(0))?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        })?;
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let n = ids.len();
+        self.purge_rows(ids, true)?;
+        Ok(n)
     }
 
     /// 按 uid64 查照片(供外部工具按持久标识引用)。
@@ -3358,7 +3467,7 @@ impl Store {
                             put.execute(rusqlite::params![id])?;
                         }
                     }
-                    Self::delete_purge_ids_tx(&tx)?;
+                    Self::delete_purge_ids_tx(&tx, false)?;
                 }
                 let existed = probe
                     .exists(rusqlite::named_params! { ":frn64": r.frn64 })
@@ -3409,7 +3518,7 @@ impl Store {
             }
             let n: usize = tx.query_row("SELECT COUNT(*) FROM purge_ids", [], |r| r.get(0))?;
             if n > 0 {
-                Self::delete_purge_ids_tx(&tx)?;
+                Self::delete_purge_ids_tx(&tx, false)?;
             }
             tx.commit()?;
             Ok(n)
@@ -4031,13 +4140,18 @@ impl Store {
         if limit == 0 {
             return Vec::new();
         }
-        // 只按 `thumb_ok=0` 取行(叠加 `rich_state=0` 会让被 `promote_dir`
-        // 抬起的行同时命中两条队列);坏文件台账与自有目录都在 SQL 里排掉 ——
-        // 排不干净的话低 id 那批会被 Rust 侧整批滤空,队列就不再收敛。
+        // 取行口径 = `thumb_ok=0` **且派生门放行**(`rich_state<>0`)。
+        //
+        // 少了后半条的话,库里凡是「不在用户派生作用域内」的行(构建临时目录、
+        // ProgramData 之类,动辄十几万)都会被闲时队列一直取出来做缩略图 ——
+        // 队列永远不空、worker 永远不停,而用户眼前一张图都不会多。
+        // `rich_state=0` 是派生门明确判过「不要做」的,这里必须认。
+        // 坏文件台账与自有目录都在 SQL 里排掉 —— 排不干净的话低 id 那批会
+        // 被 Rust 侧整批滤空,队列就不再收敛。
         let mut sql = String::from(
             "SELECT p.id, p.path FROM photos p
              LEFT JOIN bad_media b ON b.path = p.path
-             WHERE p.thumb_ok=0 AND b.path IS NULL",
+             WHERE p.thumb_ok=0 AND p.rich_state<>0 AND b.path IS NULL",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if !skip.is_empty() {
@@ -4278,17 +4392,17 @@ impl Store {
     // ===== S5 派生作用域账本:dir_intent / bad_media / rich_state =====
 
     /// 读一条目录意图(未落账返回 None)。
+    ///
+    /// 判定口径与 [`ScopeMap`] 一致 —— **最长前缀命中**:祖先目录落过账、
+    /// 本级没落的,读出来是祖先那条。否则「用户明确不要」会被本级的一次
+    /// 空查询漏掉。
     pub fn dir_intent(&self, path: &str) -> Option<DirIntent> {
-        let p = norm_dir(path);
-        self.read(move |conn| {
-            conn.query_row(
-                "SELECT path,volume,frn,state,source,since_usn,needs_refresh
-                 FROM dir_intent WHERE path=?1",
-                rusqlite::params![p],
-                dir_intent_row,
-            )
-            .ok()
-        })
+        ScopeMap::load(self).intent_of(path).cloned()
+    }
+
+    /// 记下「这个目录别再纳入」:落一条 `never` 账,盖过祖先目录的纳入。
+    pub fn mark_dir_never(&self, dir: &str, source: &str) -> Result<()> {
+        self.set_dir_intent(&DirIntent::new(dir, INTENT_NEVER, source))
     }
 
     /// 落账一条目录意图。
@@ -4446,20 +4560,51 @@ impl Store {
     /// 一次目录就又开始每轮重试。子树口径与 [`ScopeMap`] 的最长前缀命中一致:
     /// 账本上写 `My Pictures` 就该覆盖 `My Pictures\2024`,否则那些行永远停在
     /// 未纳入。返回置行数。
+    ///
+    /// 落过 `never` 的子目录整棵跳过:里面的行不该跟着祖先的纳入排进队 ——
+    /// 否则「移出图库」一点就白做了。判定由调用方在写账本前把住(见
+    /// [`crate::db::ScopeMap::state_of`]),这里只管子树那一路。
     pub fn promote_dir(&self, dir: &str) -> Result<usize> {
         let (eq, sub) = dir_like(dir);
+        let skip = self.never_prefixes();
         self.write(move |conn| {
-            Ok(conn
-                .execute(
-                    "UPDATE photos SET rich_state=?1
-                     WHERE rich_state=0
-                       AND thumb_ok=0
-                       AND path NOT IN (SELECT path FROM bad_media)
-                       AND (parent LIKE ?2 ESCAPE '\\' OR parent LIKE ?3 ESCAPE '\\')",
-                    rusqlite::params![RICH_PENDING, eq, sub],
-                )
-                .unwrap_or(0))
+            let mut st = match conn.prepare(
+                "UPDATE photos SET rich_state=?1
+                 WHERE rich_state=0
+                   AND thumb_ok=0
+                   AND path NOT IN (SELECT path FROM bad_media)
+                   AND (parent LIKE ?2 ESCAPE '\\' OR parent LIKE ?3 ESCAPE '\\')
+                   AND NOT EXISTS (SELECT 1 FROM json_each(?4) AS g
+                                   WHERE photos.parent LIKE g.value ESCAPE '\\')",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Ok(0),
+            };
+            let n = st.execute(rusqlite::params![RICH_PENDING, eq, sub, str_json(&skip)])?;
+            Ok(n)
         })
+    }
+
+    /// 落过 `never` 的目录前缀(整级 LIKE 模式,口径同
+    /// [`Exclusions::own_prefix_globs`])。
+    ///
+    /// 给放行/取行 SQL 排掉「用户明确不要」的子树用:账本判定在 Rust 侧,
+    /// SQL 里只剩这几条前缀,一次绑定就能排掉。
+    pub fn never_prefixes(&self) -> Vec<String> {
+        let out = self.read(|conn| {
+            let mut st = match conn.prepare("SELECT path FROM dir_intent WHERE state='never'") {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            st.query_map([], |r| r.get::<_, String>(0))
+                .map(|it| {
+                    it.filter_map(|r| r.ok())
+                        .map(|p| own_dir_prefix(&p))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        out
     }
 
     /// 按张放行:只把屏幕上这几张缺缓存的照片抬进派生队列。
@@ -4749,16 +4894,17 @@ impl Store {
     }
 
     /// 隐藏整个目录子树(重复隐藏只刷新时间)。
+    ///
+    /// 只存目录本身:子树那一档的 LIKE 前缀在查询侧由 [`Store::hidden_prefixes`]
+    /// 现算并绑定 —— 存成列的话,SQLite 不会拿列值去折叠大小写。
     pub fn hide_dir(&self, path: &str) -> Result<()> {
         let p = norm_dir(path);
-        let bs = like_prefix(&p.replace('/', "\\"), '\\');
-        let sl = like_prefix(&p.replace('\\', "/"), '/');
         let now = chrono::Utc::now().timestamp_millis();
         self.write(move |conn| {
             conn.execute(
-                "INSERT INTO dir_hidden(path,like_bs,like_sl,ts) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(path) DO UPDATE SET like_bs=?2, like_sl=?3, ts=?4",
-                rusqlite::params![p, bs, sl, now],
+                "INSERT INTO dir_hidden(path,ts) VALUES(?1,?2)
+                 ON CONFLICT(path) DO UPDATE SET ts=?2",
+                rusqlite::params![p, now],
             )?;
             Ok(())
         })
@@ -4964,19 +5110,48 @@ impl Store {
                 .unwrap_or_default()
         })
     }
-}
 
-/// `dir_intent` 一行 → [`DirIntent`](列序与 SELECT 一致)。
-fn dir_intent_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DirIntent> {
-    Ok(DirIntent {
-        path: r.get(0)?,
-        volume: r.get(1)?,
-        frn: r.get(2)?,
-        state: r.get(3)?,
-        source: r.get(4)?,
-        since_usn: r.get(5)?,
-        needs_refresh: r.get::<_, i64>(6)? != 0,
-    })
+    /// 隐藏目录的整级 LIKE 前缀名单(口径同 [`own_dir_prefix`])。
+    ///
+    /// 给「排掉隐藏子树」的 SQL 绑定用 —— 一次绑完,不必逐目录拼参数。
+    pub fn hidden_prefixes(&self) -> Vec<String> {
+        self.read(|conn| {
+            let mut st = match conn.prepare("SELECT path FROM dir_hidden") {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            st.query_map([], |r| r.get::<_, String>(0))
+                .map(|it| {
+                    it.filter_map(|r| r.ok())
+                        .map(|p| own_dir_prefix(&p))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    /// 视图侧的隐藏目录谓词:「就是那个目录」+「它下面的子目录」。
+    ///
+    /// 等值那一档写在 [`HIDDEN_DIR_CLAUSE`] 里(主键索引,一次 SEARCH 定位);
+    /// 子目录那一档走绑定名单 —— 存成列的话 SQLite 不会拿列值去折叠大小写。
+    ///
+    /// 返回 `(谓词, 名单)`:名单非空时谓词末尾多一个 `json_each`,调用方按
+    /// [`str_json`] 的口径把它绑在**最后一个**占位符上。没登记隐藏目录时
+    /// 名单为空,谓词里也不出现 `json_each`。
+    pub fn hidden_clause(&self) -> (String, Vec<String>) {
+        let mut sql = HIDDEN_DIR_CLAUSE.to_string();
+        let prefixes = self.hidden_prefixes();
+        if !prefixes.is_empty() {
+            // ESCAPE 的字面量只能一个字符:SQL 里写 `'\'`,Rust 串里是 `'\\'`。
+            // 子查询的列名只能 `AS g` + `g.value`:`json_each(?) AS g(key)`
+            // 这种写法是语法错误,整条语句 prepare 不出来。
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM json_each(?) AS g \
+                 WHERE p.parent LIKE g.value ESCAPE '\\')",
+            );
+        }
+        (sql, prefixes)
+    }
 }
 
 impl Drop for Store {
@@ -5002,6 +5177,26 @@ pub fn fnv1a64(s: &str) -> u64 {
     h
 }
 
+/// 目录 → 整级前缀的 LIKE 模式(尾部分隔符剥掉,补一个裸 `%`)。
+///
+/// 「等于这个目录」和「它下面还有子目录」两种命中都罩到,同名更长的目录
+/// (`cache` vs `cached_photos`)不会误伤。分隔符按路径自己的写法挑
+/// (POSIX 用 `/`)。
+///
+/// 出口是 LIKE 口径:声明了 `ESCAPE '\'` 之后,模式里**每个**字面反斜杠都得写
+/// 两遍(分隔符也算),只有结尾的 `%` 留作通配。差一遍整棵子树就一条也匹配
+/// 不到 —— 不报错,只是静默漏排。
+pub fn own_dir_prefix(dir: &str) -> String {
+    let d = norm_dir(dir);
+    let base = d.trim_end_matches(['\\', '/']);
+    let sep = if d.contains('/') && !d.contains('\\') {
+        "/"
+    } else {
+        "\\\\"
+    };
+    format!("{}{}%", like_escape(base), sep)
+}
+
 /// LIKE 通配符转义(\、%、_ 在路径名里出现时避免被当作模式符)。
 fn like_escape(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -5018,14 +5213,17 @@ fn skip_json(skip: &[i64]) -> String {
 }
 
 /// 字符串名单绑成 JSON 数组(路径类名单走 `json_each`,免逐个拼参数)。
-fn str_json(items: &[String]) -> String {
+///
+/// 只做 JSON 这一层的转义:`json_each` 解掉一层后还原成调用方给的串。所以
+/// 调用方要给的就是最终形态 —— 拿它去比 `LIKE ... ESCAPE '\'` 的,得先按
+/// LIKE 口径转好(见 [`own_dir_prefix`])。
+pub(crate) fn str_json(items: &[String]) -> String {
     let quoted: Vec<String> = items
         .iter()
         .map(|s| {
             let mut o = String::with_capacity(s.len() + 2);
             o.push('"');
             for ch in s.chars() {
-                // 反斜杠是 LIKE 的转义前导,JSON 串里也要转义:两层各加一层。
                 if ch == '"' || ch == '\\' {
                     o.push('\\');
                 }
@@ -5047,7 +5245,7 @@ fn str_json(items: &[String]) -> String {
 /// 转义口径:`ESCAPE '\'` 下字面反斜杠要写两遍,而结尾那个 `%` 必须**裸着**
 /// 才是通配符。所以子树模式 = 转义后的目录 + 转义后的分隔符 + 裸 `%`;
 /// 卷根要先去掉结尾分隔符,否则会多转义出一个字面反斜杠。
-pub(crate) fn dir_like(dir: &str) -> (String, String) {
+pub fn dir_like(dir: &str) -> (String, String) {
     let d = norm_dir(dir);
     let base = d.trim_end_matches(['\\', '/']);
     // 子树通配的分隔符跟着路径自己的写法走:POSIX 上 `photos.parent` 只有 `/`,
@@ -6241,6 +6439,223 @@ mod tests {
         );
     }
 
+    /// `never` 账盖过祖先目录的纳入:点祖先排进来的行,never 子树不许跟着排。
+    ///
+    /// 「从图库移除」只摘监听是不够的 —— 祖先还纳着,监听兜底轮询会把行收回来。
+    #[test]
+    fn never_ledger_blocks_promote_under_ancestor() {
+        let store = Store::open_mem().unwrap();
+        {
+            let c = store.test_conn();
+            c.execute(
+                "INSERT INTO photos(id,path,parent,mtime,size,thumb_ok,rich_state) VALUES
+                 (1,'D:\\all\\a.jpg','D:\\all',0,0,0,0),
+                 (2,'D:\\all\\keep\\b.jpg','D:\\all\\keep',0,0,0,0),
+                 (3,'D:\\all\\drop\\c.jpg','D:\\all\\drop',0,0,0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(store.promote_dir("D:\\all").unwrap(), 3, "先整棵排进来");
+        let pending = || -> Vec<i64> {
+            let c = store.test_conn();
+            let v: Vec<i64> = c
+                .prepare("SELECT id FROM photos WHERE rich_state=?1 ORDER BY id")
+                .unwrap()
+                .query_map([RICH_PENDING], |r| r.get(0))
+                .unwrap()
+                .filter_map(|x| x.ok())
+                .collect();
+            drop(c);
+            v
+        };
+        assert_eq!(pending(), vec![1, 2, 3], "第一轮的落点");
+        store.mark_dir_never("D:\\all\\drop", SRC_REMOVE).unwrap();
+        // 落账后新来的行不该再被祖先的纳入带进来。
+        {
+            let c = store.test_conn();
+            c.execute(
+                "INSERT INTO photos(id,path,parent,mtime,size,thumb_ok,rich_state) VALUES
+                 (4,'D:\\all\\drop\\sub\\d.jpg','D:\\all\\drop\\sub',0,0,0,0),
+                 (5,'D:\\all\\keep\\e.jpg','D:\\all\\keep',0,0,0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        // 前缀清单交给 SQL 排子树:never 那棵的新行该被罩住,keep 下的照排。
+        let np = store.never_prefixes();
+        assert_eq!(np, vec!["D:\\\\all\\\\drop\\\\%".to_string()], "整级子树模式");
+        // 端到端:再点祖先,never 那棵整棵跳过 —— 只有 keep 下的 5 号进来。
+        assert_eq!(
+            store.promote_dir("D:\\all").unwrap(),
+            1,
+            "只放行 never 之外的新行"
+        );
+        assert_eq!(
+            pending(),
+            vec![1, 2, 3, 5],
+            "4 号在 never 子树里,没被放行"
+        );
+    }
+
+    /// 借写连接前不许回滚遗留事务:上一段借连接留下的未收干净的事务,
+    /// 得由借的人自己清掉,而不是让下一个用连接的人莫名其妙少了改动。
+    #[test]
+    fn test_conn_leaves_no_open_transaction() {
+        let store = Store::open_mem().unwrap();
+        store
+            .test_conn()
+            .execute(
+                "INSERT INTO photos(id,path,parent,mtime,size,thumb_ok,rich_state)
+                 VALUES(1,'D:\\p\\a.jpg','D:\\p',0,0,0,0)",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store.test_conn().is_autocommit(),
+            "夹具用完连接不该留下开着的事务"
+        );
+        store.write(|conn| {
+            conn.execute("UPDATE photos SET rich_state=?1 WHERE id=1", [RICH_PENDING])
+                .unwrap();
+        });
+        assert_eq!(
+            store.test_conn().query_row(
+                "SELECT COUNT(*) FROM photos WHERE rich_state=?1",
+                [RICH_PENDING],
+                |r| r.get::<_, i64>(0)
+            ).unwrap(),
+            1,
+            "网关写完的改动还在"
+        );
+    }
+
+    /// 前缀名单要能在 SQL 里当 LIKE 模式用:`json_each` 解出来的值必须
+    /// 仍是 LIKE 转义后的形态(字面反斜杠两遍),否则一条也匹配不到。
+    #[test]
+    fn never_prefix_works_as_like_pattern_in_sql() {
+        let store = Store::open_mem().unwrap();
+        {
+            let c = store.test_conn();
+            c.execute(
+                "INSERT INTO photos(id,path,parent,mtime,size,thumb_ok,rich_state) VALUES
+                 (1,'D:\\all\\drop\\a.jpg','D:\\all\\drop\\sub',0,0,0,0),
+                 (2,'D:\\all\\keep\\b.jpg','D:\\all\\keep',0,0,0,0)",
+                [],
+            )
+            .unwrap();
+        }
+        store.mark_dir_never("D:\\all\\drop", SRC_REMOVE).unwrap();
+        let js = str_json(&store.never_prefixes());
+        let (n, back, hit): (i64, String, i64) = store
+            .test_conn()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM json_each(?1) AS g),
+                        (SELECT MAX(g.value) FROM json_each(?1) AS g),
+                        (SELECT COUNT(*) FROM photos p
+                          WHERE EXISTS (SELECT 1 FROM json_each(?1) AS g
+                                        WHERE p.parent LIKE g.value ESCAPE '\\'))",
+                rusqlite::params![js],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "名单绑进去就是一条");
+        assert_eq!(
+            back,
+            "D:\\\\all\\\\drop\\\\%",
+            "解出来是 LIKE 口径:字面反斜杠两遍"
+        );
+        assert_eq!(hit, 1, "解出来的前缀罩得住 never 那棵");
+    }
+
+    /// 账本判定走最长前缀命中:`never` 压得住祖先的纳入,
+    /// 而用户再点/再导入(显式表态)能把它覆盖回来。
+    #[test]
+    fn deepest_ledger_entry_wins() {
+        let store = Store::open_mem().unwrap();
+        store
+            .set_dir_intent(&DirIntent::new("D:\\all", INTENT_IMPORTED, SRC_INITIAL_DIALOG))
+            .unwrap();
+        let map = ScopeMap::load(&store);
+        assert!(
+            map.includes("D:\\all\\drop\\deep"),
+            "祖先纳入,深层目录也在范围内"
+        );
+        store
+            .mark_dir_never("D:\\all\\drop", SRC_REMOVE)
+            .unwrap();
+        let map = ScopeMap::load(&store);
+        assert_eq!(
+            map.state_of("D:\\all\\drop\\deep"),
+            Some(INTENT_NEVER),
+            "本级落过 never,盖过祖先的纳入"
+        );
+        assert!(
+            !map.includes("D:\\all\\drop\\deep"),
+            "never 子树不在派生范围内"
+        );
+        assert!(
+            map.includes("D:\\all\\keep"),
+            "兄弟目录不受影响"
+        );
+        assert!(
+            !map.explicit_import("D:\\all\\drop"),
+            "never 也不算用户亲手导入(软排除不让路)"
+        );
+        // 用户重新导入 → 显式表态覆盖回纳入。
+        store
+            .set_dir_intent(&DirIntent::new("D:\\all\\drop", INTENT_IMPORTED, SRC_IMPORT))
+            .unwrap();
+        let map = ScopeMap::load(&store);
+        assert!(
+            map.includes("D:\\all\\drop"),
+            "重新导入把 never 覆盖回来"
+        );
+        assert!(map.explicit_import("D:\\all\\drop"), "软排除该让路");
+    }
+
+    /// `imported_dirs` 走同一条口径:被 `never` 压掉的目录不再列进常用位置。
+    #[test]
+    fn imported_dirs_respects_never() {
+        let store = Store::open_mem().unwrap();
+        store
+            .set_dir_intent(&DirIntent::new("D:\\pics", INTENT_IMPORTED, SRC_IMPORT))
+            .unwrap();
+        assert_eq!(store.imported_dirs().len(), 1);
+        store.mark_dir_never("D:\\pics", SRC_REMOVE).unwrap();
+        assert!(
+            store.imported_dirs().is_empty(),
+            "移出图库后不该再出现在常用位置里"
+        );
+    }
+
+    /// 单点读账本跟批量口径必须一致 —— 本级没落账、祖先落了也算。
+    #[test]
+    fn dir_intent_single_read_matches_scope_map() {
+        let store = Store::open_mem().unwrap();
+        store
+            .set_dir_intent(&DirIntent::new("D:\\all", INTENT_IMPORTED, SRC_INITIAL_DIALOG))
+            .unwrap();
+        assert_eq!(
+            store.dir_intent("D:\\all\\drop\\deep").map(|d| d.state),
+            Some(INTENT_IMPORTED.to_string()),
+            "单点读也走最长前缀命中"
+        );
+        store.mark_dir_never("D:\\all\\drop", SRC_REMOVE).unwrap();
+        assert_eq!(
+            store.dir_intent("D:\\all\\drop\\deep").map(|d| d.state),
+            Some(INTENT_NEVER.to_string()),
+            "最深的账本说话"
+        );
+        assert!(
+            store
+                .never_prefixes()
+                .iter()
+                .any(|p| p.starts_with("D:\\\\all\\\\drop")),
+            "SQL 侧也能排掉这棵子树"
+        );
+    }
+
     /// P0 修复固化:新库 photos 表必须带 star 列
     /// (scan.rs INSERT / timeline.rs SELECT·UPDATE 都依赖它;旧库靠 ALTER 迁移补)。
     /// settings 读写(人脸算法版本迁移用)。
@@ -7095,16 +7510,18 @@ mod tests {
         assert_eq!(ids, vec![3], "中档跳过名单生效");
     }
 
+    /// 闲时队列只碰派生门放行的行(`rich_state<>0`);id 4 是「派生门判过
+    /// 不要做」的行,不进队列,免得它把队列撑成永不停。
     #[test]
     fn missing_idle_skips_given_ids() {
         let store = Store::open_mem().unwrap();
         {
             let c = store.test_conn();
-            for id in [1i64, 2, 3] {
+            for (id, rich) in [(1i64, 1i64), (2, 1), (3, 1), (4, 0)] {
                 c.execute(
                     "INSERT INTO photos(id,path,parent,mtime,size,rich_state,thumb_ok)
-                     VALUES(?1,'/x/' || ?1 || '.jpg','/x',0,0,0,0)",
-                    rusqlite::params![id],
+                     VALUES(?1,'/x/' || ?1 || '.jpg','/x',0,0,?2,0)",
+                    rusqlite::params![id, rich],
                 )
                 .unwrap();
             }
@@ -7114,7 +7531,7 @@ mod tests {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        assert_eq!(ids, vec![3], "闲时队列跳过名单生效");
+        assert_eq!(ids, vec![3], "闲时队列跳过名单生效,派生门外的行不进队列");
     }
 
     /// 坏文件台账与自有目录都在 SQL 里排掉 —— 排不干净的话低 id 那批会被

@@ -541,6 +541,7 @@ fn session_permits(cores: usize) -> usize {
 impl AiSched {
     /// 启动三阶段 worker;`enabled=false` 时先停在暂停态。
     pub fn spawn(store: Arc<Store>, enabled: bool) -> Self {
+        crate::diag::log("ai.sched-spawn", &format!("enabled={enabled}"));
         // 服务进程只维护名字索引,不加载模型也不起 worker。
         let service = crate::db::service_mode();
         let enabled = enabled && !service;

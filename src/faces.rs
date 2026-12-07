@@ -210,11 +210,25 @@ pub fn pending_rebuild(store: &Store) -> bool {
     effective_sig(store).is_empty()
 }
 
-/// 开机自动续扫判据:非待重建、有待办、模型就位(是否已有在跑扫描由调用方判)。
+/// 开机自动续扫的待办上限。
+///
+/// 超了就**不自动发起**:待办上万意味着这次不是「补几张漏扫的」,而是要把
+/// 整库重跑一遍——那是几十小时的活,不该在用户没点头的情况下占着 CPU 跑。
+/// 入口仍在(人物页手动扫),这里只挡「开机就自己跑起来」这条路。
+pub const RESUME_AUTO_MAX: usize = 2_000;
+
+/// 开机自动续扫判据:非待重建、有待办、模型就位、待办没多到要用户拍板
+/// (是否已有在跑扫描由调用方判)。
 pub fn should_resume(store: &Store) -> bool {
     !pending_rebuild(store)
-        && remaining_count(store) > 0
         && crate::ai::face::Faces::models_present(current_algo(store))
+        && in_auto_range(store)
+}
+
+/// 待办量是否还在「自动补漏」的范围内(不含待办为 0 的情形)。
+pub fn in_auto_range(store: &Store) -> bool {
+    let n = remaining_count(store);
+    n > 0 && n <= RESUME_AUTO_MAX
 }
 
 /// 旧库迁移口径:face_done=1 且算法标识未变,视为已按当前版本处理。

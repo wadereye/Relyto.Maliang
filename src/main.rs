@@ -13,6 +13,7 @@ mod assets;
 mod assets_format;
 mod curves;
 mod db;
+mod diag;
 mod device;
 mod effects;
 mod exif;
@@ -635,6 +636,9 @@ fn main() -> eframe::Result {
     #[cfg(feature = "ai")]
     crate::ai::pre_init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // 诊断埋点先于一切:后面每个阶段都要能对上时间线。
+    diag::init();
+    diag::log("process.start", &format!("pid={} args={:?}", std::process::id(), args));
     // 更新与 WPD 探针不访问图库,跳过数据目录迁移。
     let skip_data_migration = matches!(
         args.first().map(String::as_str),
@@ -651,9 +655,13 @@ fn main() -> eframe::Result {
     // 统一配置迁移(旧 data.location / update.ini → maliang.ini)必须最先行:
     // 后续一切配置与数据目录解析都只认新文件。update-helper 子命令也要跑,
     // 否则 --check-update 会在迁移前读到空配置。
-    crate::db::migrate_legacy_configs();
+    {
+        let _t = diag::timer("stage.config-migrate");
+        crate::db::migrate_legacy_configs();
+    }
     // 数据目录 pending 迁移必须先于一切打开库/索引的动作(包括命令行子命令)。
     if !skip_data_migration {
+        let _t = diag::timer("stage.data-migrate");
         crate::db::migrate_pending_data();
     }
     // 服务模式由 SCM 在 session 0 拉起:那里没有父终端可挂,日志走数据目录下的
@@ -665,21 +673,33 @@ fn main() -> eframe::Result {
         win::attach_parent_console();
     }
     // 命令行分支不走 App::new,这里单独读一次界面语言设置。
+    let _t = diag::timer("stage.lang-init");
     crate::i18n::init_from_settings();
+    drop(_t);
     if handle_cli(&args) {
         return Ok(());
     }
     // 数据目录迁完后机器级标记要跟上:服务只认标记,不更新就继续在旧目录建库。
     // 必须先于 restore_service_if_interrupted —— 那里可能顺手把服务起回来。
-    sync_machine_marker_after_migration();
+    {
+        let _t = diag::timer("stage.marker-sync");
+        sync_machine_marker_after_migration();
+    }
     // 上次替换留下的旧程序备份,这时已没人占用,顺手清掉。
-    update::cleanup_old_exe();
+    {
+        let _t = diag::timer("stage.cleanup-old-exe");
+        update::cleanup_old_exe();
+    }
     // 上次安装把服务停了却没起回来(helper 被杀 / 断电)时,在这里补一次。
-    update::restore_service_if_interrupted();
+    {
+        let _t = diag::timer("stage.restore-service");
+        update::restore_service_if_interrupted();
+    }
 
     // 单实例:同一登录会话只允许一个马良 GUI 进程。已有实例在跑时,
     // 激活它的主窗口并弹提示,本进程随即退出(命令行子命令/服务模式不在此列)。
     // 守卫必须活到 main 结束 —— 提前 drop 等于交出单实例权。
+    let _t = diag::timer("stage.single-instance");
     let _instance_guard = match win::acquire_single_instance() {
         Some(guard) => guard,
         None => {
@@ -688,12 +708,19 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+    drop(_t);
 
     // UI 线程提优先级(UI 线程 ABOVE_NORMAL,
     // 扫描/缩略图后台线程 BELOW_NORMAL —— 交互永远优先于后台计算)。
     win::set_current_thread_priority(win::Priority::AboveNormal);
 
+    let _t = diag::timer("stage.db-open");
     let store = db::Store::open().expect("打开索引数据库失败");
+    diag::log(
+        "db.opened",
+        &format!("photos={} watched={}", store.photo_count(), store.list_watched().len()),
+    );
+    drop(_t);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Relyto.Maliang")
@@ -708,9 +735,13 @@ fn main() -> eframe::Result {
         "Relyto.Maliang",
         options,
         Box::new(move |cc| {
+            let _t = diag::timer("stage.app-new");
             let mut app = app::App::new(cc, app_store.clone());
             app.set_shutdown(app_shutdown.clone());
+            drop(_t);
+            let _t2 = diag::timer("stage.initial-tasks");
             app.start_initial_tasks(cc.egui_ctx.clone());
+            drop(_t2);
             Ok(Box::new(app))
         }),
     );

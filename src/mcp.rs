@@ -697,7 +697,12 @@ fn search_tool(store: &Store, args: &Json) -> Result<Json, String> {
             binds.push(s(&format!("{date_to}~")));
         }
     }
-    where_sql.push(hidden_clause());
+    // 隐藏目录放在最后:子树名单的 `?` 也跟着排到最后,绑定时补一个值即可。
+    let (hidden, hidden_prefixes) = hidden_clause(store);
+    where_sql.push(hidden);
+    if !hidden_prefixes.is_empty() {
+        binds.push(s(&crate::db::str_json(&hidden_prefixes)));
+    }
 
     let where_sql = if where_sql.is_empty() {
         String::new()
@@ -829,9 +834,11 @@ fn detail_tool(store: &Store, args: &Json) -> Json {
     }
 }
 
-/// 隐藏目录子句(与 db::HIDDEN_DIR_CLAUSE 同义;独立写避免耦合)。
-fn hidden_clause() -> String {
-    crate::db::HIDDEN_DIR_CLAUSE.to_string()
+/// 隐藏目录子句 + 子树名单(口径同 [`crate::db::Store::hidden_clause`])。
+///
+/// 名单非空时调用方得把它绑在**最后一个**占位符上 —— 见 `search_tool`。
+fn hidden_clause(store: &Store) -> (String, Vec<String>) {
+    store.hidden_clause()
 }
 
 /// 取单张照片的展示行(与 search_photos 同构,另含效果栈)。

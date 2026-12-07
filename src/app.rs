@@ -386,6 +386,10 @@ struct ScanResult {
     cancelled: bool,
     err: Option<String>,
     scope: String,
+    /// 本次真正扫过的根:完成时只对这些出队,忙时登记却没扫的不碰。
+    roots: Vec<std::path::PathBuf>,
+    /// 任务动词(状态栏措辞跟着任务变,不能在完成时现读共享字段)。
+    verb: String,
 }
 
 type Dup = (i64, Vec<i64>);
@@ -560,10 +564,13 @@ pub struct App {
     scan_ctrl: Option<Arc<crate::scan::ScanControl>>,
     /// 扫描进度显示的文案(如"正在扫描整个图库…")。
     scan_scope: String,
-    /// 后台入库任务的动词(整库/目录扫描是「扫描」,导入页勾选取用「导入」):
+    /// 当前后台任务的动词(整库/目录扫描是「扫描」,导入页勾选取用「导入」):
     /// 两条路共用同一个结果通道与状态栏进度,措辞得跟着任务变。
-    scan_verb: &'static str,
+    /// 随任务下发、完成时随结果回来 —— 续扫顶掉的是下一个任务,不是当前这个。
+    scan_verb: String,
     status: String,
+    /// 上一帧的时刻(诊断埋点用;关掉埋点后恒为 None)。
+    last_frame: Option<std::time::Instant>,
     dups: Vec<Dup>,
     /// 重复组缓存是否过期(进入重复视图时才重算,不进每次 rebuild)。
     dups_dirty: bool,
@@ -1956,6 +1963,11 @@ fn folder_of(path: &str) -> String {
         .unwrap_or_default()
 }
 
+/// 行集规模(诊断日志用):`rows` 在收尾时已被移走,只能现取长度。
+fn rows_note(rows: &[PhotoRow]) -> usize {
+    rows.len()
+}
+
 /// path 是否落在 dir 的子树里(含 dir 本身)。与 folder_of 同口径:
 /// 两边都是扫描器写库的规范化路径,按字节前缀 + 分隔符比对即可。
 /// 用于「点上级目录 = 显示子树全部照片」的递归聚合。
@@ -3181,6 +3193,7 @@ impl App {
             scan_rx: None,
             scan_ctrl: None,
             scan_scope: String::new(),
+            scan_verb: t("扫描").to_string(),
             scroll_throttle: crate::scroll::ScrollSmoother::new(600.0, 0.0),
             thumb_decode_budget: crate::scroll::MAX_THUMB_DECODE_BYTES_PER_FRAME,
             thumb_decode_count: 0,
@@ -3261,6 +3274,7 @@ impl App {
             import_imported: 0,
             import_failures: Vec::new(),
             status: t("就绪").into(),
+            last_frame: None,
             dups: Vec::new(),
             dups_dirty: true,
             dup_near: false,
@@ -3415,7 +3429,6 @@ impl App {
             last_import_src: String::new(),
             import_tree_open: HashSet::new(),
             import_tree_kids: HashMap::new(),
-            scan_verb: t("扫描"),
             people_sort,
             album_new_win: false,
             pending_thumbs: 0,
@@ -3542,6 +3555,15 @@ impl App {
     }
 
     pub fn start_initial_tasks(&mut self, ctx: egui::Context) {
+        crate::diag::log(
+            "startup.begin",
+            &format!(
+                "rows={} scope_init={} svc_want={:?}",
+                self.rows.len(),
+                self.store.scope_initialized(),
+                self.svc_want()
+            ),
+        );
         // 快速查找后台线程(即输即搜:走管道问索引服务,毫秒级回命中)。
         let (stx, srx, _) = spawn_search_worker();
         self.search_tx = Some(stx);
@@ -3601,7 +3623,10 @@ impl App {
         // 新接入的相机/手机/可移动盘 → 自动扫描该卷。
         self.device_watch = Some(crate::device::spawn_device_watcher(ctx.clone()));
         self.last_volumes = crate::device::removable_volumes();
-        self.rebuild();
+        {
+            let _t = crate::diag::timer("startup.rebuild");
+            self.rebuild();
+        }
         // 人脸模型就位检查:缺件时提示可下载(不替用户花流量,点了才联网)。
         #[cfg(feature = "ai")]
         self.check_face_models();
@@ -3609,6 +3634,7 @@ impl App {
         // 正常完成/取消都会出队;本项目改用持久化队列,
         // 进程中途退出后仍可在下次启动时继续。
         let pending = self.store.pending_scans();
+        crate::diag::log("startup.scan-decision", &format!("pending={} scanned_roots={}", pending.len(), self.store.list_watched().len()));
         if !pending.is_empty() {
             let roots: Vec<PathBuf> = pending.iter().map(|(r, _)| PathBuf::from(r)).collect();
             let scope = if pending.len() == 1 {
@@ -3664,6 +3690,7 @@ impl App {
             if self.store.get_setting("skip_initial_scan").as_deref() == Some("1") {
                 self.apply_initial_scope(InitialScope::Limited, false);
             } else {
+                crate::diag::log("startup.dialog.scope-ask", "");
                 self.scope_ask = true;
             }
         }
@@ -4963,7 +4990,12 @@ impl App {
         if !self.store.adoptable_dir(dir, deliberate) {
             return false;
         }
-        if !self.store.dir_intent(dir).is_some_and(|d| d.included()) {
+        let scope = crate::db::ScopeMap::load(&self.store);
+        // 落过 never 的一律不接:用户刚把它移出图库,再点进来是反着来的。
+        if scope.state_of(dir) == Some(crate::db::INTENT_NEVER) {
+            return false;
+        }
+        if !scope.includes(dir) {
             let _ = self
                 .store
                 .set_dir_intent(&crate::db::DirIntent::new(dir, state, source));
@@ -5396,10 +5428,20 @@ impl App {
     }
 
     fn rebuild(&mut self) {
+        let diag_on = crate::diag::enabled();
+        let t_q = std::time::Instant::now();
         // 排序与过滤都在 SQL 侧完成:rows 即"当前视图该显示的行",
         // UI 层不再拿全表二次排序(大图库下每帧搬全表不可接受)。
         let rows = timeline::load_query(&self.store, self.sort_by, self.sort_rev, &self.filters)
             .unwrap_or_default();
+        if diag_on {
+            crate::diag::span(
+                "rebuild.query",
+                t_q.elapsed().as_millis(),
+                &format!("rows={}", rows.len()),
+            );
+        }
+        let t_rest = std::time::Instant::now();
         // 月份组序与组内行同向:未反向 = 新在前,勾了「反向排序」则旧在前。
         self.months = timeline::by_month(&rows, self.sort_rev);
         let mut seen = BTreeSet::new();
@@ -5434,26 +5476,31 @@ impl App {
         // 工具栏 spinner:本视图还有多少张缩略图没落地(后台 worker 在补就是"有活")。
         self.pending_thumbs = self.rows.iter().filter(|r| r.thumb_ok == 0).count();
         self.refresh_tier_count();
+        if diag_on {
+            crate::diag::span(
+                "rebuild.total",
+                t_rest.elapsed().as_millis(),
+                &format!("rows={} folders={} pending_thumbs={}", rows_note(&self.rows), self.folders.len(), self.pending_thumbs),
+            );
+        }
     }
 
     /// 重算首页「最近更新」成员:只查库收人,不重载 `rows`。
+    ///
+    /// 取的是「当前视图行集 ∩ 最近更新」:视图行集已经过排序与过滤
+    /// (隐藏目录、移出的子树都在 SQL 侧排掉了),所以这里不再逐行跑排除
+    /// 判定 —— 那会把每张候选都摊开成一次目录祖先遍历。视图为空时(按
+    /// 文件夹浏览、搜索没命中)首页跟着空,而不是绕过过滤另取一批。
     fn refresh_recent(&mut self) {
         let watched = self.store.watched_stats();
         let roots: Vec<String> = watched.iter().map(|(p, _)| p.clone()).collect();
         let ids = timeline::load_recent(&self.store, &roots, RECENT_LIMIT * 3).unwrap_or_default();
-        let excl = crate::scan::Exclusions::from_store(&self.store);
         let mut recent = Vec::with_capacity(RECENT_LIMIT);
         for id in ids {
             let Some(&i) = self.id_row.get(&id) else {
                 continue;
             };
-            let dir = self.rows[i].parent.as_str();
-            if dir.is_empty()
-                || matches!(
-                    excl.exclude_layer_dir(Path::new(dir)),
-                    Some(crate::scan::ExcludeLayer::Hard)
-                )
-            {
+            if self.rows[i].parent.is_empty() {
                 continue;
             }
             recent.push(i);
@@ -5494,22 +5541,37 @@ impl App {
     /// 在同一线程里把「库里有行、磁盘已消失」的行移出图库(以磁盘为准,
     /// 离线根整根跳过)。常规扫描/导入/设备扫描不做删除,维持原口径。
     fn start_scan_roots_ext(&mut self, roots: Vec<PathBuf>, scope: &str, reconcile: bool) {
+        // 先登记再抢执行权:没抢到就是「忙时登记」,本会话内由收尾的续扫接手。
+        // 顺序反过来的话,正在跑的那批还没入队就被出队,请求会丢。
+        let _ = self.store.enqueue_scan(&roots, scope);
         if self.scan_busy.swap(true, Ordering::SeqCst) {
-            // 忙时也登记:本次请求不丢,当前扫描结束后由续扫逻辑接管。
-            let _ = self.store.enqueue_scan(&roots, scope);
+            crate::diag::log("scan.queued", &format!("scope={scope} roots={}", roots.len()));
+            self.status = t_with(
+                "已有{p1}在跑,{scope}已排队,结束后自动接着扫",
+                &[
+                    ("p1", (self.scan_verb).to_string()),
+                    ("scope", scope.to_string()),
+                ],
+            );
             return;
         }
-        let _ = self.store.enqueue_scan(&roots, scope);
+        crate::diag::log(
+            "scan.begin",
+            &format!(
+                "scope={scope} reconcile={reconcile} roots={:?}",
+                roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()
+            ),
+        );
         let store = self.store.clone();
         let busy = self.scan_busy.clone();
         let scope_owned = scope.to_string();
+        let verb = self.scan_verb.clone();
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
         // 进度与取消控制(进度回调 + 退出检查)。
         let ctrl = Arc::new(crate::scan::ScanControl::new());
         self.scan_ctrl = Some(ctrl.clone());
         self.scan_scope = scope_owned.clone();
-        self.scan_verb = t("扫描");
         self.status = t_with(
             "正在{p1}{scope}…",
             &[
@@ -5521,7 +5583,18 @@ impl App {
             // L1 索引住在服务进程里,UI 侧不再持有 `IndexFile`,
             // 所以监听根的发现走 walkdir —— 这正是的口径:全盘发现与
             // 结构入库由服务负责,监听根只是用户挑的那几个目录,walkdir 足够。
+            let t_scan = std::time::Instant::now();
             let res = crate::scan::scan_dir_ctrl(&store, &roots, &ctrl, None);
+            if let Ok(s) = &res {
+                crate::diag::span(
+                    "scan.end",
+                    t_scan.elapsed().as_millis(),
+                    &format!(
+                        "scanned={} indexed={} unchanged={} excluded={} cancelled={}",
+                        s.scanned, s.indexed, s.unchanged, s.excluded_dirs, s.cancelled
+                    ),
+                );
+            }
             let mut removed = 0usize;
             if reconcile {
                 if let Ok(s) = &res {
@@ -5535,11 +5608,6 @@ impl App {
                 }
             }
             busy.store(false, Ordering::SeqCst);
-            // 无论成功/失败/取消都出队(取消是用户意志,不续扫);
-            // 只有线程根本没跑完(进程退出)才会残留 → 下次启动续扫。
-            for r in &roots {
-                let _ = store.dequeue_scan(&r.to_string_lossy());
-            }
             let msg = match res {
                 Ok(s) => ScanResult {
                     scanned: s.scanned,
@@ -5550,6 +5618,8 @@ impl App {
                     cancelled: s.cancelled,
                     err: None,
                     scope: scope_owned,
+                    roots,
+                    verb,
                 },
                 Err(e) => ScanResult {
                     scanned: 0,
@@ -5560,6 +5630,8 @@ impl App {
                     cancelled: false,
                     err: Some(e.to_string()),
                     scope: scope_owned,
+                    roots,
+                    verb,
                 },
             };
             let _ = tx.send(msg);
@@ -5764,6 +5836,7 @@ impl App {
                 self.import_tree_kids.clear();
             }
             let excl = crate::scan::Exclusions::from_store(&self.store);
+            let map = crate::db::ScopeMap::load(&self.store);
             let mut kids: Vec<(PathBuf, bool)> = std::fs::read_dir(dir)
                 .into_iter()
                 .flatten()
@@ -5774,9 +5847,8 @@ impl App {
                         && excl.exclude_layer_dir(p) != Some(crate::scan::ExcludeLayer::Hard)
                 })
                 .map(|p| {
-                    let blue = self
-                        .store
-                        .dir_intent(&p.to_string_lossy())
+                    let blue = map
+                        .intent_of(&p.to_string_lossy())
                         .is_some_and(|d| d.state == crate::db::INTENT_IMPORTED);
                     (p, blue)
                 })
@@ -6066,30 +6138,38 @@ impl App {
             self.status = t("没有待导入的勾选(已入库的会跳过)").into();
             return false;
         }
-        if self.scan_busy.swap(true, Ordering::SeqCst) {
+        // 与扫描共用同一份忙标志:排队信息要看得见,不能只说「稍后再试」。
+        if self.scan_busy.load(Ordering::SeqCst) {
             self.status = t("已有扫描在跑,请等它结束后再导入所选").into();
             return false;
         }
-        for dir in dirs {
-            let _ = self.store.upsert_watched(&dir);
+        for dir in &dirs {
+            let _ = self.store.upsert_watched(dir);
             self.include_dir(
                 &dir.display().to_string(),
                 crate::db::INTENT_IMPORTED,
                 crate::db::SRC_IMPORT,
             );
         }
+        if self.scan_busy.swap(true, Ordering::SeqCst) {
+            self.status = t("已有扫描在跑,请等它结束后再导入所选").into();
+            return false;
+        }
         let store = self.store.clone();
         let busy = self.scan_busy.clone();
         let scope = t_with("所选 {p1} 张", &[("p1", (paths.len()).to_string())]);
+        let verb = t("导入").to_string();
+        self.scan_verb = verb.clone();
         self.scan_scope = scope.clone();
-        self.scan_verb = t("导入");
-        let scope_owned = scope.clone();
         let (tx, rx) = mpsc::channel();
         self.scan_rx = Some(rx);
         let ctrl = Arc::new(crate::scan::ScanControl::new());
         ctrl.set_total(paths.len());
         self.scan_ctrl = Some(ctrl.clone());
-        self.status = t_with("正在{scope}…", &[("scope", scope.to_string())]);
+        self.status = t_with(
+            "正在{p1}{scope}…",
+            &[("p1", verb.clone()), ("scope", scope.clone())],
+        );
         std::thread::spawn(move || {
             let mut scanned = 0usize;
             let mut indexed = 0usize;
@@ -6118,7 +6198,10 @@ impl App {
                 removed: 0,
                 cancelled,
                 err: None,
-                scope: scope_owned,
+                scope,
+                // 按张导入不入扫描队列,没有要出队的根。
+                roots: Vec::new(),
+                verb,
             };
             let _ = tx.send(msg);
         });
@@ -11621,23 +11704,39 @@ impl App {
         }
     }
 
-    /// 文件夹管理器 > 从图库移除:删该文件夹(含子文件夹)索引 + 取消监听。
+    /// 文件夹管理器 > 从图库移除:整棵子树移出图库 + 取消监听 + 落一条 `never` 账。
+    ///
+    /// 三本账要一起动:光摘监听的话,祖先目录的纳入还在,监听兜底轮询会把
+    /// 这些行再收回来 —— 移除就成了「只清一次」。落了 `never` 之后派生门
+    /// 不再放行,重新纳入只可能来自用户再点/再导入。
+    ///
+    /// 删索引放后台线程:一个几万张的目录逐张清引用表会把 UI 卡住。
+    /// 账本先落 —— `never` 是幂等的,重复落一次不要紧,但漏落会让监听
+    /// 把这些行再收回来。
     fn remove_folder_from_library(&mut self, folder: &str) {
-        match timeline::remove_photos_under(&self.store, folder) {
-            Ok(n) => {
-                let _ = self.store.remove_watched(Path::new(folder));
-                self.status = t_with(
-                    "已移除 {folder} 下 {n} 张索引(未删除磁盘文件)",
-                    &[("folder", folder.to_string()), ("n", n.to_string())],
-                );
-                self.sel.clear();
-                self.preview = None;
-                self.preview_tex = None;
-                self.rebuild();
-                self.watched = self.store.watched_stats();
-            }
-            Err(e) => self.status = t_with("移除失败: {e}", &[("e", e.to_string())]),
+        if self.maint_rx.is_some() {
+            self.status = t("维护操作进行中…").into();
+            return;
         }
+        let _ = self.store.remove_watched(Path::new(folder));
+        let _ = self.store.mark_dir_never(folder, crate::db::SRC_REMOVE);
+        let store = self.store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.maint_rx = Some(rx);
+        let folder_owned = folder.to_string();
+        self.status = t_with("正在从图库移除 {folder} …", &[("folder", folder.to_string())]);
+        std::thread::spawn(move || {
+            let r = store
+                .remove_dir_subtree(&folder_owned)
+                .map(|n| {
+                    t_with(
+                        "已移除 {folder} 下 {n} 张索引,该文件夹不再纳入图库(未删除磁盘文件)",
+                        &[("folder", folder_owned.clone()), ("n", n.to_string())],
+                    )
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(r);
+        });
     }
 
     /// 强制刷新缩略图(的 `force_thumb_update` 偏好)。
@@ -15538,6 +15637,25 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 帧间隔看门狗:上一帧到这一帧的间隔就是界面「卡住」的时长。
+        // 只在超过阈值时落一行,免得空闲期的定时重绘把日志刷满。
+        if crate::diag::enabled() {
+            let now = std::time::Instant::now();
+            if let Some(prev) = self.last_frame {
+                let gap = now.duration_since(prev).as_millis();
+                if gap >= 300 {
+                    crate::diag::log(
+                        "frame.stall",
+                        &format!(
+                            "gap={gap}ms busy={} status={}",
+                            self.busy(),
+                            self.status
+                        ),
+                    );
+                }
+            }
+            self.last_frame = Some(now);
+        }
         self.maybe_leave_projector(ctx);
         // 先给整帧铺一层底色:面板之间万一留出空隙,也不会露出窗口的黑色清屏色。
         // 这一层画在最底层,所有面板照常盖在上面。
@@ -15570,13 +15688,25 @@ impl eframe::App for App {
                 self.check_face_algo_version();
             }
         }
-        // 开机自动续扫:待办>0 且模型就位、非待重建、无在跑扫描时后台接着扫
-        // (范围沿用已记住的选择);只查一次,模型缺失不弹下载窗。
+        // 开机自动续扫:待办在「补漏」量级且模型就位、非待重建、无在跑扫描时
+        // 后台接着扫(范围沿用已记住的选择);只查一次,模型缺失不弹下载窗。
+        // 待办上万时不自动跑 —— 那是重跑整库,得用户自己点。
         #[cfg(feature = "ai")]
         if !self.face_resume_done {
             self.face_resume_done = true;
-            if self.face_rx.is_none() && crate::faces::should_resume(&self.store) {
-                self.start_face_scan();
+            if self.face_rx.is_none() {
+                if crate::faces::should_resume(&self.store) {
+                    self.start_face_scan();
+                } else {
+                    let n = crate::faces::remaining_count(&self.store);
+                    if n > crate::faces::RESUME_AUTO_MAX {
+                        crate::diag::log("face.resume-skipped", &format!("remaining={n}"));
+                        self.status = t_with(
+                            "有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始",
+                            &[("n", n.to_string())],
+                        );
+                    }
+                }
             }
         }
         // 显示优先:上一帧真正画在屏幕上的目录整批发给后台 worker
@@ -15639,6 +15769,13 @@ impl eframe::App for App {
             if let Ok(r) = rx.try_recv() {
                 self.scan_rx = None;
                 self.scan_ctrl = None;
+                // 只出队本次真正扫过的根:排队期间新登的根留着,由下面的续扫接手。
+                // 取消也出队(用户意志,不续扫);只有线程没跑完才留到下次启动。
+                for p in &r.roots {
+                    let _ = self.store.dequeue_scan(&p.to_string_lossy());
+                }
+                let verb = r.verb.clone();
+                self.scan_verb = verb.clone();
                 #[cfg(feature = "ai")]
                 let ai_enqueue =
                     r.err.is_none() && !r.cancelled && r.indexed > 0 && self.ai_enabled;
@@ -15646,7 +15783,7 @@ impl eframe::App for App {
                     Some(e) => t_with(
                         "{p1}{p2}失败: {e}",
                         &[
-                            ("p1", (self.scan_verb).to_string()),
+                            ("p1", verb.clone()),
                             ("p2", (r.scope).to_string()),
                             ("e", e.to_string()),
                         ],
@@ -15654,14 +15791,14 @@ impl eframe::App for App {
                     None if r.cancelled => t_with(
                         "{p1}{p2}已取消:已索引 {p3} 张(已处理 {p4} 个文件)",
                         &[
-                            ("p1", (self.scan_verb).to_string()),
+                            ("p1", verb.clone()),
                             ("p2", (r.scope).to_string()),
                             ("p3", (r.indexed).to_string()),
                             ("p4", (r.scanned).to_string()),
                         ],
                     ),
                     None => {
-                        let mut msg = t_with("{p1}{p2}完成:发现 {p3} 个文件,索引 {p4} 张(未变跳过 {p5} 张,排除目录 {p6} 个)", &[("p1", (self.scan_verb).to_string()), ("p2", (r.scope).to_string()), ("p3", (r.scanned).to_string()), ("p4", (r.indexed).to_string()), ("p5", (r.unchanged).to_string()), ("p6", (r.excluded_dirs).to_string())]);
+                        let mut msg = t_with("{p1}{p2}完成:发现 {p3} 个文件,索引 {p4} 张(未变跳过 {p5} 张,排除目录 {p6} 个)", &[("p1", verb), ("p2", (r.scope).to_string()), ("p3", (r.scanned).to_string()), ("p4", (r.indexed).to_string()), ("p5", (r.unchanged).to_string()), ("p6", (r.excluded_dirs).to_string())]);
                         if r.removed > 0 {
                             msg.push_str(&t_with(
                                 ";{p1} 个已消失文件移出图库",
@@ -15675,6 +15812,24 @@ impl eframe::App for App {
                 #[cfg(feature = "ai")]
                 if ai_enqueue {
                     self.enqueue_all_ai();
+                }
+                // 本会话内的续扫:排队等过的根在这里接上,不必等下次启动。
+                // 用户刚按了取消的不再接。
+                if !r.cancelled {
+                    let pend = self.store.pending_scans();
+                    if !pend.is_empty() {
+                        let roots: Vec<PathBuf> =
+                            pend.iter().map(|(p, _)| PathBuf::from(p)).collect();
+                        let scope = if pend.len() == 1 {
+                            t_with("续扫 {p1}", &[("p1", (pend[0].0).to_string())])
+                        } else {
+                            t_with(
+                                "续扫 {p1} 个已排队的目录",
+                                &[("p1", (pend.len()).to_string())],
+                            )
+                        };
+                        self.start_scan_roots(roots, &scope);
+                    }
                 }
             }
         }
@@ -17076,7 +17231,7 @@ impl eframe::App for App {
                     if let Some(ctrl) = &self.scan_ctrl {
                         let (done, total) = ctrl.counts();
                         let frac = ctrl.fraction();
-                        let verb = self.scan_verb;
+                        let verb = self.scan_verb.as_str();
                         ui.separator();
                         let visited = ctrl.visited();
                         if total == 0 {
@@ -17240,10 +17395,12 @@ impl eframe::App for App {
                             .show(ui, |ui| {
                                 // 常用位置:四个壳目录 + 用户导入目录。点了直接定位到
                                 // 图库里对应的目录,目录没导入时状态栏给出明确提示。
-                                for (label, path) in crate::db::common_dirs(&self.store) {
-                                    let imported = self
-                                        .store
-                                        .dir_intent(&path.to_string_lossy())
+                                let places = crate::db::common_dirs(&self.store);
+                                // 整本账读一次再逐个上色(逐目录查会放大成全表读 × N)。
+                                let map = crate::db::ScopeMap::load(&self.store);
+                                for (label, path) in &places {
+                                    let imported = map
+                                        .intent_of(&path.to_string_lossy())
                                         .is_some_and(|d| d.state == crate::db::INTENT_IMPORTED);
                                     let color = if imported {
                                         crate::theme::p().accent
@@ -17257,7 +17414,7 @@ impl eframe::App for App {
                                             .on_hover_text(t("定位到这个常用位置"))
                                             .clicked()
                                         {
-                                            self.goto_known_dir(Some(path), &label);
+                                            self.goto_known_dir(Some(path.clone()), label);
                                         }
                                     });
                                 }
@@ -18819,12 +18976,14 @@ impl eframe::App for App {
                         ui.label(t("(空)用上面的「添加文件夹…」把图片文件夹加入图库。"));
                     }
                     let watched = self.watched.clone();
+                    // 整本账读一次再逐个上色(逐目录查会放大成全表读 × N)。
+                    let map = crate::db::ScopeMap::load(&self.store);
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        for (path, count) in watched {
-                            let exists = Path::new(&path).is_dir();
-                            let imported = self
-                                .store
-                                .dir_intent(&path)
+                        for (path, count) in &watched {
+                            let path_str = path.as_str();
+                            let exists = Path::new(path_str).is_dir();
+                            let imported = map
+                                .intent_of(path)
                                 .is_some_and(|d| d.state == crate::db::INTENT_IMPORTED);
                             let color = if imported {
                                 crate::theme::p().accent
@@ -18834,7 +18993,7 @@ impl eframe::App for App {
                             ui.horizontal(|ui| {
                                 ui.add(folder_icon_colored(color));
                                 ui.vertical(|ui| {
-                                    ui.label(egui::RichText::new(&path).strong());
+                                    ui.label(egui::RichText::new(path_str).strong());
                                     ui.small(if exists {
                                         t_with(
                                             "{count} 张照片 · 状态正常",
@@ -18851,13 +19010,14 @@ impl eframe::App for App {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui.button(t("从图库移除…")).clicked() {
-                                            self.confirm_folder_remove = Some(path.clone());
+                                            self.confirm_folder_remove =
+                                                Some(path_str.to_string());
                                             close = true;
                                         }
                                         if ui.button(t("重新扫描")).clicked() {
                                             self.start_scan_roots(
-                                                vec![PathBuf::from(&path)],
-                                                &path,
+                                                vec![PathBuf::from(path_str)],
+                                                path_str,
                                             );
                                             close = true;
                                         }

@@ -827,7 +827,20 @@ pub fn spawn_worker(
             }
             let vis: Vec<String> = visible2.lock().unwrap().clone();
             let skip: Vec<i64> = cloud_skip.iter().copied().collect();
+            let t_batch = std::time::Instant::now();
             let out = backfill_tier(&store, t, &vis, &skip, batch).unwrap_or_default();
+            if crate::diag::enabled() {
+                crate::diag::span(
+                    "thumb.batch",
+                    t_batch.elapsed().as_millis(),
+                    &format!(
+                        "tier={:?} got={} cloud={}",
+                        t,
+                        out.ok.len(),
+                        out.cloud_skipped.len()
+                    ),
+                );
+            }
             let had_cloud = !out.cloud_skipped.is_empty();
             cloud_skip.extend(out.cloud_skipped);
             let ids = out.ok;
