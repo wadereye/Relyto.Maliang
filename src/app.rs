@@ -1071,8 +1071,6 @@ pub struct App {
     /// 开机续扫/对账/缓存维护推迟到空闲后发起。
     deferred_startup: bool,
     #[cfg(feature = "ai")]
-    face_resume_done: bool,
-    #[cfg(feature = "ai")]
     face_version_checked: bool,
     #[cfg(feature = "ai")]
     drawer_auto_tags: Option<(i64, String, Vec<(i64, f32, String)>)>,
@@ -3525,8 +3523,6 @@ impl App {
             face_scope_common,
             #[cfg(feature = "ai")]
             deferred_startup: false,
-            #[cfg(feature = "ai")]
-            face_resume_done: false,
             #[cfg(feature = "ai")]
             face_version_checked: false,
             #[cfg(feature = "ai")]
@@ -16241,23 +16237,21 @@ impl eframe::App for App {
             }
         }
         // 开机自动续扫:待办在「补漏」量级且模型就位、非待重建、无在跑扫描时
-        // 后台接着扫(范围沿用已记住的选择);只查一次,模型缺失不弹下载窗。
+        // 后台接着扫(范围沿用已记住的选择);每帧问一次,闸门没开就一直等,
+        // 不再只查一次错过就等下次启动。模型缺失不弹下载窗。
         // 待办上万时不自动跑 —— 那是重跑整库,得用户自己点。
         #[cfg(feature = "ai")]
-        if !self.face_resume_done && crate::idle::idle() {
-            self.face_resume_done = true;
-            if self.face_rx.is_none() {
-                if crate::faces::should_resume(&self.store) {
-                    self.start_face_scan();
-                } else {
-                    let n = crate::faces::remaining_count(&self.store);
-                    if n > crate::faces::RESUME_AUTO_MAX {
-                        crate::diag::log("face.resume-skipped", &format!("remaining={n}"));
-                        self.status = t_with(
-                            "有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始",
-                            &[("n", n.to_string())],
-                        );
-                    }
+        if crate::idle::idle() && self.face_rx.is_none() {
+            if crate::faces::should_resume(&self.store) {
+                self.start_face_scan();
+            } else {
+                let n = crate::faces::remaining_count(&self.store);
+                if n > crate::faces::RESUME_AUTO_MAX {
+                    crate::diag::log("face.resume-skipped", &format!("remaining={n}"));
+                    self.status = t_with(
+                        "有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始",
+                        &[("n", n.to_string())],
+                    );
                 }
             }
         }
