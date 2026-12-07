@@ -826,9 +826,17 @@ pub fn spawn_worker(
                 cloud_rounds = 0;
             }
             let vis: Vec<String> = visible2.lock().unwrap().clone();
+            // 交互冷却:全库补漏停,用户眼前的目录照常补(批次减半)。
+            let cooling = !crate::idle::idle();
+            if cooling && vis.is_empty() {
+                active2.store(false, Ordering::Relaxed);
+                std::thread::sleep(crate::idle::backoff());
+                continue;
+            }
+            let use_batch = if cooling { (batch / 2).max(1) } else { batch };
             let skip: Vec<i64> = cloud_skip.iter().copied().collect();
             let t_batch = std::time::Instant::now();
-            let out = backfill_tier(&store, t, &vis, &skip, batch).unwrap_or_default();
+            let out = backfill_tier(&store, t, &vis, &skip, use_batch).unwrap_or_default();
             if crate::diag::enabled() {
                 crate::diag::span(
                     "thumb.batch",
@@ -852,7 +860,7 @@ pub fn spawn_worker(
                 std::thread::sleep(Duration::from_millis(BATCH_GAP_MS));
                 continue;
             }
-            if t == Tier::Normal {
+            if t == Tier::Normal && !cooling {
                 let idle = backfill_idle(&store, &skip, IDLE_BATCH).unwrap_or_default();
                 cloud_skip.extend(idle.cloud_skipped);
                 if !idle.ok.is_empty() {

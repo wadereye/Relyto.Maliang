@@ -3316,7 +3316,7 @@ impl Store {
     }
 
     /// 删一批行并清掉它们的盘上缓存;`log` 决定是否写变更日志。
-    fn purge_rows(&self, ids: Vec<i64>, log: bool) -> Result<usize> {
+    pub fn purge_rows(&self, ids: Vec<i64>, log: bool) -> Result<usize> {
         const CHUNK: usize = 20_000;
         let mut total = 0usize;
         for part in ids.chunks(CHUNK) {
@@ -4398,6 +4398,30 @@ impl Store {
     /// 空查询漏掉。
     pub fn dir_intent(&self, path: &str) -> Option<DirIntent> {
         ScopeMap::load(self).intent_of(path).cloned()
+    }
+
+    /// 派生作用域外的索引行(用户主动清库;不查磁盘存在性)。
+    pub fn out_of_scope_rows(&self) -> Vec<(i64, String)> {
+        let scope = ScopeMap::load(self);
+        self.read(|conn| -> Result<Vec<(i64, String)>> {
+            let mut st = conn.prepare("SELECT id, parent, path FROM photos")?;
+            let mut out = Vec::new();
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (id, parent, path) = row;
+                if parent.is_empty() || !scope.includes(&parent) {
+                    out.push((id, path));
+                }
+            }
+            Ok(out)
+        })
+        .unwrap_or_default()
     }
 
     /// 记下「这个目录别再纳入」:落一条 `never` 账,盖过祖先目录的纳入。
@@ -8592,6 +8616,32 @@ mod tests {
         assert!(g1 > g0, "写效果栈应推进代数");
         store.set_filters_many(&[1], "[]").unwrap();
         assert!(store.filters_gen() > g1, "批量写也应推进代数");
+    }
+
+    #[test]
+    fn purge_out_of_scope_keeps_included_rows() {
+        let store = Store::open_mem().unwrap();
+        store
+            .set_dir_intent(&DirIntent::new(
+                "/in",
+                INTENT_IMPORTED,
+                SRC_INITIAL_DIALOG,
+            ))
+            .unwrap();
+        store
+            .write(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO photos(id,path,parent,mtime,size) VALUES
+                       (1,'/in/a.jpg','/in',0,0),(2,'/out/b.jpg','/out',0,0);",
+                )
+            })
+            .unwrap();
+        let out = store.out_of_scope_rows();
+        assert_eq!(out.len(), 1, "只列作用域外的行");
+        assert_eq!(out[0].1, "/out/b.jpg");
+        let ids: Vec<i64> = out.iter().map(|(id, _)| *id).collect();
+        assert_eq!(store.purge_rows(ids, false).unwrap(), 1);
+        assert_eq!(store.photo_count(), 1, "作用域内的行保留");
     }
 }
 

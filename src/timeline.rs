@@ -443,35 +443,223 @@ pub fn load_query(
         args.push(db::str_json(month_keys));
     }
     let params: Vec<&dyn rusqlite::types::ToSql> = args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
-    let rows: Vec<PhotoRow> = store.read(|conn| -> Result<Vec<PhotoRow>> {
-        let mut st = conn.prepare(&sql)?;
-        let rows: Vec<PhotoRow> = st
-            .query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                Ok(PhotoRow {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    taken: r.get(2)?,
-                    star: r.get(3)?,
-                    thumb_ok: r.get(4)?,
-                    width: r.get(5)?,
-                    height: r.get(6)?,
-                    // 池命中 → sp.value;未命中 → 回退旧 cam 列;都没有 → 空串
-                    cam: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                    lat: r.get(8)?,
-                    lon: r.get(9)?,
-                    kind: r.get(10)?,
-                    caption: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
-                    mtime: r.get(12)?,
-                    size: r.get(13)?,
-                    parent: r.get(14)?,
-                    rich_state: r.get(15)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
-    })?;
+    let rows: Vec<PhotoRow> =
+        store.read(|conn| -> Result<Vec<PhotoRow>> { rows_from_sql(conn, &sql, &params) })?;
     Ok(rows)
+}
+
+/// 把固定 16 列的结果集拾成行(取数 SQL 各入口共用)。
+fn rows_from_sql(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::types::ToSql],
+) -> Result<Vec<PhotoRow>> {
+    let mut st = conn.prepare(sql)?;
+    let rows = st
+        .query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok(PhotoRow {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                taken: r.get(2)?,
+                star: r.get(3)?,
+                thumb_ok: r.get(4)?,
+                width: r.get(5)?,
+                height: r.get(6)?,
+                // 池命中 → sp.value;未命中 → 回退旧 cam 列;都没有 → 空串
+                cam: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                lat: r.get(8)?,
+                lon: r.get(9)?,
+                kind: r.get(10)?,
+                caption: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                mtime: r.get(12)?,
+                size: r.get(13)?,
+                parent: r.get(14)?,
+                rich_state: r.get(15)?,
+            })
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+/// 按 id 集合取行(视图自带成员清单时用:重复组、相簿成员)。
+///
+/// 只取给定的 id,不扫全表 —— 大图库下这三个视图的成员通常只占
+/// 极小一部分,整库取行(十几万行)纯属浪费。
+/// 顺序按传入的 id 顺序返回,调用方要的排序自己掌握。
+pub fn load_rows_by_ids(store: &Store, ids: &[i64]) -> Result<Vec<PhotoRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // id 多了 SQL 的变参上限会顶到(999 个);分批取,批间保持传入顺序。
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(500) {
+        let sql = format!(
+            "SELECT p.id, p.path, p.taken_utc, p.star, p.thumb_ok, p.width, p.height,
+                    COALESCE(sp.value, p.cam, ''), p.lat, p.lon, p.kind, p.caption,
+                    p.mtime, p.size, p.parent, p.rich_state
+             FROM photos p
+             LEFT JOIN string_pool sp ON sp.pool = ?1 AND sp.value_id = p.cam_id
+             WHERE p.id IN ({})",
+            chunk
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut args: Vec<&dyn rusqlite::types::ToSql> = vec![&CAM_POOL];
+        for id in chunk {
+            args.push(id);
+        }
+        let rows: Vec<PhotoRow> =
+            store.read(|conn| -> Result<Vec<PhotoRow>> { rows_from_sql(conn, &sql, &args) })?;
+        out.extend(rows);
+    }
+    // 分批打乱了整体顺序:按传入的 id 顺序排回去。
+    let want: std::collections::HashMap<i64, usize> =
+        ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    out.sort_by_key(|r| want.get(&r.id).copied().unwrap_or(usize::MAX));
+    Ok(out)
+}
+
+/// 目录清单(每个目录的代表照片 id 与张数),供文件夹树的目录骨架独立取数。
+///
+/// 只出目录与统计,不取整行 —— 目录树要的是「有哪些目录」,
+/// 不是「每个目录里的每张照片」。张数供组头显示。
+pub fn folder_index(store: &Store) -> Vec<(String, i64, usize)> {
+    store
+        .read(|conn| -> Result<Vec<(String, i64, usize)>> {
+            let mut st = conn.prepare(
+                "SELECT parent, MIN(id), COUNT(*) FROM photos GROUP BY parent ORDER BY parent",
+            )?;
+            let rows: Vec<(String, i64, usize)> = st
+                .query_map([], |r| {
+                    let n: i64 = r.get(2)?;
+                    Ok((r.get(0)?, r.get(1)?, n as usize))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            Ok(rows)
+        })
+        .unwrap_or_default()
+}
+
+/// 取某个目录(不含子孙)内的行(平铺文件夹按目录分块时用)。
+///
+/// `photos.parent` 上有覆盖索引,按目录取是索引点查;不按路径前缀扫,
+/// 是为了不去匹配整棵子树。平铺视图的目录分组用的也是 `parent` 口径,
+/// 两边一致。
+pub fn load_parent_rows(
+    store: &Store,
+    dir: &str,
+    sort: SortBy,
+    reverse: bool,
+    filters: &Filters,
+) -> Result<Vec<PhotoRow>> {
+    let mut param_at = PARAM_BASE;
+    let (mut where_sql, mut args) = query_filter(store, filters, &mut param_at);
+    let at = param_at;
+    where_sql.push(format!("p.parent = ?{at}"));
+    args.push(dir.to_string());
+    let tk = time_key_sql();
+    let order = match (sort, reverse) {
+        (SortBy::Date, false) => format!("({tk} IS NULL), {tk} DESC"),
+        (SortBy::Date, true) => format!("({tk} IS NULL), {tk} ASC"),
+        (SortBy::Recent, false) => format!("{MTIME_SQL} DESC"),
+        (SortBy::Recent, true) => format!("{MTIME_SQL} ASC"),
+        (SortBy::Size, false) => "p.size DESC".to_string(),
+        (SortBy::Size, true) => "p.size ASC".to_string(),
+        (SortBy::Type, false) => {
+            "(p.ext IS NULL OR p.ext = ''), COALESCE(p.ext, '') COLLATE NOCASE ASC, p.path COLLATE NOCASE ASC".to_string()
+        }
+        (SortBy::Type, true) => {
+            "(p.ext IS NOT NULL AND p.ext <> ''), COALESCE(p.ext, '') COLLATE NOCASE DESC, p.path COLLATE NOCASE DESC".to_string()
+        }
+        (SortBy::Name, false) => "p.path COLLATE NOCASE ASC".to_string(),
+        (SortBy::Name, true) => "p.path COLLATE NOCASE DESC".to_string(),
+    };
+    let sql = format!(
+        "SELECT p.id, p.path, p.taken_utc, p.star, p.thumb_ok, p.width, p.height,
+                COALESCE(sp.value, p.cam, ''), p.lat, p.lon, p.kind, p.caption,
+                p.mtime, p.size, p.parent, p.rich_state
+         FROM photos p
+         LEFT JOIN string_pool sp ON sp.pool = ?1 AND sp.value_id = p.cam_id
+         WHERE {}
+         ORDER BY {}",
+        where_sql.join(" AND "),
+        order
+    );
+    args.insert(0, CAM_POOL.to_string());
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+    store.read(|conn| -> Result<Vec<PhotoRow>> { rows_from_sql(conn, &sql, &params) })
+}
+
+/// 取某个目录子树内的行(文件夹视图选中某目录时用)。
+///
+/// 子树口径 = 该目录本身 + 所有子孙目录,与 `db::dir_like` 一致。
+/// 匹配列是 `photos.parent`(等于 path 的父目录),不是 path:
+/// parent 上有覆盖索引,平铺视图的目录分组也用同一列,两边口径一致。
+/// 目录名里的 `%` `_` `\` 必须转义,否则会被当成通配符。
+pub fn load_dir_rows(
+    store: &Store,
+    dir: &str,
+    sort: SortBy,
+    reverse: bool,
+    filters: &Filters,
+) -> Result<Vec<PhotoRow>> {
+    let mut param_at = PARAM_BASE;
+    let (mut where_sql, mut args) = query_filter(store, filters, &mut param_at);
+    let d = dir.trim_end_matches(['\\', '/']);
+    if d.is_empty() {
+        // 空目录 = 整个图库,交给普通取数(不拼路径前缀)。
+        return load_query(store, sort, reverse, filters, &[]);
+    }
+    // 子树口径复用 `db::dir_like`:直属该目录 + 该目录子树两条 LIKE 模式,
+    // 与扫描对账、优先目录排序用的是同一套转义与分隔符规则。
+    // 不自己拼 `=`:SQLite 的 ESCAPE 只跟在 LIKE 后面,写 `= ? ESCAPE` 是语法错;
+    // 而且 `=` 大小写敏感,路径大小写不一致时会一条都匹配不到。
+    let (eq_pat, sub_pat) = db::dir_like(dir);
+    let at_eq = param_at;
+    let at_sub = param_at + 1;
+    where_sql.push(format!(
+        "(p.parent LIKE ?{at_eq} ESCAPE '\\' OR p.parent LIKE ?{at_sub} ESCAPE '\\')"
+    ));
+    args.push(eq_pat);
+    args.push(sub_pat);
+    let tk = time_key_sql();
+    let order = match (sort, reverse) {
+        (SortBy::Date, false) => format!("({tk} IS NULL), {tk} DESC"),
+        (SortBy::Date, true) => format!("({tk} IS NULL), {tk} ASC"),
+        (SortBy::Recent, false) => format!("{MTIME_SQL} DESC"),
+        (SortBy::Recent, true) => format!("{MTIME_SQL} ASC"),
+        (SortBy::Size, false) => "p.size DESC".to_string(),
+        (SortBy::Size, true) => "p.size ASC".to_string(),
+        (SortBy::Type, false) => {
+            "(p.ext IS NULL OR p.ext = ''), COALESCE(p.ext, '') COLLATE NOCASE ASC, p.path COLLATE NOCASE ASC".to_string()
+        }
+        (SortBy::Type, true) => {
+            "(p.ext IS NOT NULL AND p.ext <> ''), COALESCE(p.ext, '') COLLATE NOCASE DESC, p.path COLLATE NOCASE DESC".to_string()
+        }
+        (SortBy::Name, false) => "p.path COLLATE NOCASE ASC".to_string(),
+        (SortBy::Name, true) => "p.path COLLATE NOCASE DESC".to_string(),
+    };
+    let sql = format!(
+        "SELECT p.id, p.path, p.taken_utc, p.star, p.thumb_ok, p.width, p.height,
+                COALESCE(sp.value, p.cam, ''), p.lat, p.lon, p.kind, p.caption,
+                p.mtime, p.size, p.parent, p.rich_state
+         FROM photos p
+         LEFT JOIN string_pool sp ON sp.pool = ?1 AND sp.value_id = p.cam_id
+         WHERE {}
+         ORDER BY {}",
+        where_sql.join(" AND "),
+        order
+    );
+    args.insert(0, CAM_POOL.to_string());
+    let params: Vec<&dyn rusqlite::types::ToSql> =
+        args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+    store.read(|conn| -> Result<Vec<PhotoRow>> { rows_from_sql(conn, &sql, &params) })
 }
 
 /// 首页「最近更新」的成员 id:数量有上限的虚拟相册,而不是把全库按时间
@@ -491,8 +679,29 @@ pub fn load_query(
 ///
 /// 排序键与「按最近更改」共用同一份 mtime 归一表达式。
 pub fn load_recent(store: &Store, roots: &[String], limit: usize) -> Result<Vec<i64>> {
-    // 参数序号从 1 起,发号器保证不跳号(`?N` 是序号不是个数)。
-    let mut param_at = 1usize;
+    let (where_sql, params) = recent_filter(store, roots, 1);
+    let sql = format!(
+        "SELECT p.id FROM photos p
+         WHERE {}
+         ORDER BY {MTIME_SQL} DESC, p.id DESC
+         LIMIT {limit}",
+        where_sql.join(" AND ")
+    );
+    store.read(|conn| -> Result<Vec<i64>> {
+        let mut st = conn.prepare(&sql)?;
+        let mut ids = Vec::with_capacity(limit);
+        let mut it =
+            st.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))?;
+        while let Some(row) = it.next() {
+            ids.push(row?);
+        }
+        Ok(ids)
+    })
+}
+
+/// 首页成员的共同谓词与绑定参数,序号从 start 起发。
+fn recent_filter(store: &Store, roots: &[String], start: usize) -> (Vec<String>, Vec<String>) {
+    let mut param_at = start;
     let mut next_param = || {
         let at = param_at;
         param_at += 1;
@@ -509,9 +718,6 @@ pub fn load_recent(store: &Store, roots: &[String], limit: usize) -> Result<Vec<
         ));
     }
     if !roots.is_empty() {
-        // 监听根按「直属或落在子树里」两档命中,口径同派生作用域
-        // (整级前缀 + 大小写不敏感)。序号一律走发号器 —— `params` 里
-        // 还混着 json 数组绑定,拿它的长度当序号会错位。
         let ors: Vec<String> = roots
             .iter()
             .filter(|d| !d.trim().is_empty())
@@ -536,23 +742,29 @@ pub fn load_recent(store: &Store, roots: &[String], limit: usize) -> Result<Vec<
             "NOT EXISTS (SELECT 1 FROM json_each(?{at}) AS g WHERE p.parent LIKE g.value ESCAPE '\\')"
         ));
     }
+    (where_sql, params)
+}
+
+/// 首页轻量行集:SQL 侧限流,只构造要显示的若干行(与 `load_recent` 同口径)。
+pub fn load_recent_rows(store: &Store, roots: &[String], limit: usize) -> Result<Vec<PhotoRow>> {
+    let (where_sql, mut args) = recent_filter(store, roots, 2);
+    // ?1 留给相机池名,故谓词从 ?2 起发号。
+    args.insert(0, CAM_POOL.to_string());
     let sql = format!(
-        "SELECT p.id FROM photos p
+        "SELECT p.id, p.path, p.taken_utc, p.star, p.thumb_ok, p.width, p.height,
+                COALESCE(sp.value, p.cam, ''), p.lat, p.lon, p.kind, p.caption,
+                p.mtime, p.size, p.parent, p.rich_state
+         FROM photos p
+         LEFT JOIN string_pool sp ON sp.pool = ?1 AND sp.value_id = p.cam_id
          WHERE {}
          ORDER BY {MTIME_SQL} DESC, p.id DESC
          LIMIT {limit}",
         where_sql.join(" AND ")
     );
-    store.read(|conn| -> Result<Vec<i64>> {
-        let mut st = conn.prepare(&sql)?;
-        let mut ids = Vec::with_capacity(limit);
-        let mut it =
-            st.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get::<_, i64>(0))?;
-        while let Some(row) = it.next() {
-            ids.push(row?);
-        }
-        Ok(ids)
-    })
+    let params: Vec<&dyn rusqlite::types::ToSql> = args.iter().map(|s| s as &dyn rusqlite::types::ToSql).collect();
+    let rows: Vec<PhotoRow> =
+        store.read(|conn| -> Result<Vec<PhotoRow>> { rows_from_sql(conn, &sql, &params) })?;
+    Ok(rows)
 }
 
 /// 按目录分组,组内与组间都保持传入顺序(即排序方式直接决定组头排列)。
@@ -2341,6 +2553,71 @@ mod tests {
             vec![rows.iter().position(|r| r.path == "/t/none.jpg").unwrap()],
             "两种时间都没有的单独一组"
         );
+    }
+
+    /// 按 id 集合取行:只装给定的 id,顺序照传入的来;库里没有的 id 跳过。
+    #[test]
+    fn load_rows_by_ids_takes_only_given() {
+        let store = Store::open_mem().unwrap();
+        let a = insert_photo(&store, "/t/a.jpg", "/t", Some("2026-11-20T00:00:00"), 0, 0, 1, 1, None);
+        let b = insert_photo(&store, "/t/b.jpg", "/t", Some("2026-11-03T00:00:00"), 0, 0, 2, 1, None);
+        let c = insert_photo(&store, "/t/c.jpg", "/t", Some("2026-10-15T00:00:00"), 0, 0, 3, 1, None);
+        let rows = load_rows_by_ids(&store, &[c, a]).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<i64>>(),
+            vec![c, a],
+            "按传入顺序返回,没点名的行不进来"
+        );
+        assert!(
+            load_rows_by_ids(&store, &[b, 999_999]).unwrap().len() == 1,
+            "库里没有的 id 跳过,不报错"
+        );
+        assert!(load_rows_by_ids(&store, &[]).unwrap().is_empty());
+    }
+
+    /// 目录子树取行:本目录 + 全部子孙目录;目录名里的通配符按字面量处理。
+    #[test]
+    fn load_dir_rows_takes_subtree() {
+        let store = Store::open_mem().unwrap();
+        insert_photo(&store, "/pics/a.jpg", "/pics", Some("2026-11-20T00:00:00"), 0, 0, 1, 1, None);
+        insert_photo(&store, "/pics/sub/b.jpg", "/pics/sub", Some("2026-11-03T00:00:00"), 0, 0, 2, 1, None);
+        insert_photo(&store, "/other/c.jpg", "/other", Some("2026-10-15T00:00:00"), 0, 0, 3, 1, None);
+        let paths = |d: &str| -> Vec<String> {
+            load_dir_rows(&store, d, SortBy::Date, false, &Filters::default())
+                .unwrap()
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        let mut got = paths("/pics");
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["/pics/a.jpg".to_string(), "/pics/sub/b.jpg".to_string()],
+            "本目录与子孙目录都进来,别处的目录不进"
+        );
+        assert!(paths("/other").contains(&"/other/c.jpg".to_string()));
+        // 目录名里的 % 是字面量,不是通配符(否则会误吞整个库)。
+        insert_photo(&store, "/pct%dir/x.jpg", "/pct%dir", None, 0, 0, 4, 1, None);
+        assert!(
+            paths("/pct%dir").contains(&"/pct%dir/x.jpg".to_string()),
+            "含百分号的目录名要能按字面量匹配到"
+        );
+    }
+
+    /// 目录清单:每个目录一行(目录名 + 代表 id + 张数),不取整行。
+    #[test]
+    fn folder_index_lists_dirs_with_counts() {
+        let store = Store::open_mem().unwrap();
+        insert_photo(&store, "/pics/a.jpg", "/pics", None, 0, 0, 1, 1, None);
+        insert_photo(&store, "/pics/b.jpg", "/pics", None, 0, 0, 2, 1, None);
+        insert_photo(&store, "/other/c.jpg", "/other", None, 0, 0, 3, 1, None);
+        let idx = folder_index(&store);
+        let pics = idx.iter().find(|(d, _, _)| d == "/pics").unwrap();
+        assert_eq!(pics.2, 2, "张数按目录里的行数算");
+        assert!(idx.iter().any(|(d, _, _)| d == "/other"));
+        let rep = pics.1;
+        assert!(rep > 0);
     }
 
     /// 月份分块:只装已加载月份的行。名单里含空串时,两种时间都没有的

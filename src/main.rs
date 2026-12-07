@@ -22,6 +22,7 @@ mod fswatch;
 mod hash;
 mod i18n;
 mod i18n_en;
+mod idle;
 mod ipc;
 #[cfg(feature = "mcp")]
 mod mcp;

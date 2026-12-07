@@ -1803,4 +1803,11 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("续扫 {p1} 个已排队的目录", "Resuming {p1} queued folder(s)"),
 ("有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始", "{n} photos have no face recognition yet; the backlog is large, so it is left for manual start on the People page"),
 ("时间线按月分块加载", "Load timeline month by month"),
+("清理作用域外的索引…", "Purge out-of-scope index…"),
+("清理作用域外的索引", "Purge out-of-scope index"),
+("将删除所有不在派生作用域内的照片索引及旁表记录,磁盘上的原文件不会动。", "This removes all photo index rows outside the derivation scope, along with their related records. Original files on disk are untouched."),
+("作用域 = 首启登记的目录 + 你亲手导入或点开的目录;移出过的目录也算不在作用域内。", "Scope = folders registered at first launch plus folders you imported or opened. Folders you removed also count as out of scope."),
+("确认清理", "Confirm purge"),
+("已清理作用域外的 {n} 条索引(原文件未动)", "Purged {n} out-of-scope index rows (original files untouched)"),
+("正在清理作用域外的索引…", "Purging out-of-scope index…"),
 ];

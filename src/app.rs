@@ -523,6 +523,16 @@ pub struct App {
     shutdown: Arc<Shutdown>,
     store: Arc<Store>,
     rows: Vec<PhotoRow>,
+    /// 用户滚过滚轮:时间线预取只在这之后启用,启动时不预取。
+    user_scrolled: bool,
+    /// 当前 rows 是首页轻量集(只装要显示的若干行),需要全量前必须先扩回。
+    rows_light: bool,
+    /// 当前 rows 是「按需视图集」:文件夹/重复/相簿三个视图只装自己要显示的行,
+    /// 不是全库。跨视图找行要退回查库(见 `photo_brief_by_id` 的用法)。
+    rows_scoped: bool,
+    /// 强制全量行集:语义搜索这类要拿全库行做比对的入口置位,
+    /// 置位期间按需取数一律让路,换视图时清掉。
+    force_full: bool,
     months: Vec<(String, Vec<usize>, bool, usize)>,
     /// 时间线视图「只装已加载月份」的开关(默认关)。大图库下 rebuild
     /// 一次装全库再全量排序,首帧要一秒多;开了之后只装已加载月份的行,
@@ -530,6 +540,8 @@ pub struct App {
     lazy_months: bool,
     /// 已加载月份键(月键或 `""`=未知时间);顺序即时间线顺序。
     loaded_months: Vec<String>,
+    /// 平铺文件夹时已加载的目录(平铺同样按目录分块,不为看不见的目录付费)。
+    loaded_folders: Vec<String>,
     folders: Vec<String>,
     selected_folder: usize,
     view: ViewKind,
@@ -675,7 +687,8 @@ pub struct App {
     exclude_input: String,
     watched: Vec<(String, usize)>,
     confirm_folder_remove: Option<String>,
-    maint_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// 回执第二位是「是否需要重建视图」:启动静默 XMP 增量 0 改动时免重建。
+    maint_rx: Option<mpsc::Receiver<Result<(String, bool), String>>>,
     /// 照片拼片进度通道。
     movie_rx: Option<mpsc::Receiver<crate::movie::Progress>>,
     /// 拼片进度(已完成帧、总帧数);None = 未在合成。
@@ -691,6 +704,10 @@ pub struct App {
     backup_confirm: Option<(i64, usize, u64)>,
     /// 与 `backup_confirm` 同批的待复制清单(确认后交给后台线程)。
     backup_pending: Vec<(i64, PathBuf, PathBuf, u64)>,
+    /// 清库确认窗开关。
+    show_purge_scope: bool,
+    /// 清库完成回报(实际删除行数)。
+    purge_rx: Option<mpsc::Receiver<usize>>,
     /// 变更历史窗口开关。
     show_changes: bool,
     /// 变更历史条目 (时间戳ms, 路径, 动作)。
@@ -732,7 +749,19 @@ pub struct App {
     folder_cells: (u64, String, Vec<usize>, String),
     /// 「文件夹」视图一次铺开所有文件夹时的分组缓存:(版本号, [(文件夹, 行下标, 组头日期)])。
     /// `by_folder` 每行都要 clone 一个目录串,逐帧重跑大图库必掉帧。
-    folder_groups: (u64, Vec<(String, Vec<usize>, String)>),
+    /// 平铺文件夹的分组:(目录, 行下标, 组日期, 该目录总张数)。
+    /// 组清单覆盖全库,行下标只给已加载的目录。
+    folder_groups: (u64, Vec<(String, Vec<usize>, String, usize)>),
+    /// 平铺视图里目录组头的高度(量一次后缓存):视口外的组只按这个高度占位,
+    /// 不真的画,否则几千个目录每帧全画会把帧率拖垮。
+    folder_head_h: f32,
+    /// 平铺视图里各目录照片网格的高度(画过时记下):视口外的已加载目录
+    /// 按这个高度占位,滚动条长度才准。
+    folder_grid_h: HashMap<String, f32>,
+    /// 平铺视图里网格的可用宽度(每帧从 `photo_grid` 记下来)。
+    folder_avail_w: f32,
+    /// 滚动埋点上一次记下的偏移(限频用)。
+    scroll_logged_y: f32,
     /// 上一帧主图库的滚动偏移(用于算增量)。
     last_scroll_y: f32,
     /// 上一帧主图库视口高度(作为阻尼的可视范围)。
@@ -1032,6 +1061,9 @@ pub struct App {
     #[cfg(feature = "ai")]
     face_scope_common: bool,
     /// 开机自动续扫只查一次。
+    #[cfg(feature = "ai")]
+    /// 开机续扫/对账/缓存维护推迟到空闲后发起。
+    deferred_startup: bool,
     #[cfg(feature = "ai")]
     face_resume_done: bool,
     #[cfg(feature = "ai")]
@@ -3187,8 +3219,13 @@ impl App {
             shutdown: Arc::new(Shutdown::new()),
             store,
             rows: Vec::new(),
+            user_scrolled: false,
+            rows_light: true,
+            rows_scoped: false,
+            force_full: false,
             months: Vec::new(),
             loaded_months: Vec::new(),
+            loaded_folders: Vec::new(),
             folders: Vec::new(),
             selected_folder: 0,
             view: initial_view.unwrap_or(ViewKind::Recent),
@@ -3226,6 +3263,10 @@ impl App {
             fx_cache: std::cell::RefCell::new(FxCache::new()),
             folder_cells: Default::default(),
             folder_groups: Default::default(),
+            folder_head_h: 0.0,
+            folder_grid_h: HashMap::new(),
+            folder_avail_w: 0.0,
+            scroll_logged_y: 0.0,
             last_scroll_y: 0.0,
             last_viewport_h: 600.0,
             last_content_h: 0.0,
@@ -3374,6 +3415,8 @@ impl App {
             backup_sets: Vec::new(),
             backup_confirm: None,
             backup_pending: Vec::new(),
+            show_purge_scope: false,
+            purge_rx: None,
             show_changes: false,
             change_log: Vec::new(),
             show_bad_media: false,
@@ -3469,6 +3512,8 @@ impl App {
             face_stage: (0, 0, false),
             #[cfg(feature = "ai")]
             face_scope_common,
+            #[cfg(feature = "ai")]
+            deferred_startup: false,
             #[cfg(feature = "ai")]
             face_resume_done: false,
             #[cfg(feature = "ai")]
@@ -3662,59 +3707,9 @@ impl App {
         // 人脸模型就位检查:缺件时提示可下载(不替用户花流量,点了才联网)。
         #[cfg(feature = "ai")]
         self.check_face_models();
-        // 上次中断的扫描(持久化队列残留)自动续扫。
-        // 正常完成/取消都会出队;本项目改用持久化队列,
-        // 进程中途退出后仍可在下次启动时继续。
-        let pending = self.store.pending_scans();
-        crate::diag::log("startup.scan-decision", &format!("pending={} scanned_roots={}", pending.len(), self.store.list_watched().len()));
-        if !pending.is_empty() {
-            let roots: Vec<PathBuf> = pending.iter().map(|(r, _)| PathBuf::from(r)).collect();
-            let scope = if pending.len() == 1 {
-                t_with("续扫 {p1}", &[("p1", (pending[0].0).to_string())])
-            } else {
-                t_with(
-                    "续扫 {p1} 个上次中断的目录",
-                    &[("p1", (pending.len()).to_string())],
-                )
-            };
-            self.start_scan_roots(roots, &scope);
-        } else if self.store.scope_initialized() {
-            // 启动增量对账(删除侧):程序关着的时候被外部删掉的照片,这里补摘。
-            // 范围 = 全部监听根(含手动加的文件夹);根离线(盘没挂/目录没了)
-            // 整根跳过,不会误清。增量扫描对未变的文件只 stat 不解码,开销可忽略;
-            // 摘行后同线程清掉对应缩略图缓存。首扫 / 续扫已占用扫描线程时不重复发。
-            let roots = self.store.list_watched();
-            if !roots.is_empty() {
-                self.start_scan_roots_ext(roots, t("启动对账"), true);
-            }
-        }
-        // 缩略图缓存:数据目录迁走后,旧系统缓存要在后台搬到新落点;
-        // 孤儿 GC 与台账对账排在它后面串行跑 —— 否则「文件还没搬到、
-        // 台账却说丢了」会把整库缩略图重生成一遍。GC 只在硬排除清理
-        // 真摘了行、或从来没跑过时做一次大扫。
-        {
-            let purged = self
-                .store
-                .hard_purged
-                .load(std::sync::atomic::Ordering::Relaxed);
-            let need_gc = purged > 0 || self.store.get_setting("thumb_gc_v1").is_none();
-            let store = self.store.clone();
-            let gctx = ctx.clone();
-            std::thread::spawn(move || {
-                crate::win::set_current_thread_priority(crate::win::Priority::BelowNormal);
-                crate::db::auto_relocate_system_cache();
-                if need_gc {
-                    let root = crate::db::cache_dir();
-                    // 孤儿文件 GC + 台账缺失对账:前者清「文件在、行没了」的
-                    // 垃圾,后者救「台账在、文件没了」的灰格子(缓存目录被
-                    // 外部清空 / 搬移后的自动恢复)。
-                    let _ = crate::thumbs::gc_orphans(&store, &root);
-                    let _ = crate::thumbs::gc_missing_tiers(&store, &root);
-                    let _ = store.set_setting("thumb_gc_v1", "1");
-                }
-                gctx.request_repaint();
-            });
-        }
+        // 续扫、对账、缓存搬迁与孤儿 GC 都是自动活:推迟到空闲后统一发起,
+        // 首帧只管把首页呈现出来(见 `run_deferred_startup`)。
+        self.deferred_startup = true;
         // 首次启动先问派生作用域(两档单选、无取消,必须答一次)。
         // 答完才落账 `dir_intent` 并发起首扫;`skip_initial_scan` 偏好短路 ——
         // 明确说过不要首扫的用户按保守档静默落账,不弹窗。
@@ -5481,8 +5476,88 @@ impl App {
         v
     }
 
+    /// 当前视图要显示的行:有则只装这些,没有则装全库。
+    ///
+    /// 文件夹 / 重复照片 / 相簿三个视图的成员本来就是有限的:
+    /// 相簿是用户攒的集合,重复组是哈希撞车的少数派,文件夹选中一个目录时
+    /// 也只有那棵子树。它们原先却都为「看不见的行」付了整库的取数代价
+    /// (十几万行,几百毫秒)。这里按视图给出该装哪些行,取数层照单取行。
+    ///
+    /// 返回 `None` = 装全库(默认口径,时间线与首页走这条)。
+    fn scoped_rows(&mut self) -> Option<Vec<PhotoRow>> {
+        match self.view {
+            // 重复组:成员就是组里的 id。
+            ViewKind::Duplicates => {
+                let ids: Vec<i64> = self
+                    .dups
+                    .iter()
+                    .flat_map(|(_, ids)| ids.iter().copied())
+                    .collect();
+                Some(timeline::load_rows_by_ids(&self.store, &ids).unwrap_or_default())
+            }
+            // 相簿:成员是相簿里的照片。没选相簿时一页都不显示,
+            // 但也不能因此回落成取整库 —— 那是白付一次全量取数。
+            ViewKind::Albums => match self.sel_album {
+                Some(a) => {
+                    let ids = self.store.album_photo_ids(a);
+                    Some(timeline::load_rows_by_ids(&self.store, &ids).unwrap_or_default())
+                }
+                None => Some(Vec::new()),
+            },
+            // 文件夹:平铺全部文件夹时按目录分块(只装已加载目录的行);
+            // 选中某个目录时只装那棵子树。
+            ViewKind::Folder => {
+                if self.folder_show_all {
+                    // 平铺的组头清单来自全库聚合(不取行),行只装已加载的目录。
+                    let mut rows = Vec::new();
+                    for d in &self.loaded_folders {
+                        rows.extend(timeline::load_parent_rows(
+                            &self.store,
+                            d,
+                            self.sort_by,
+                            self.sort_rev,
+                            &self.filters,
+                        )
+                        .unwrap_or_default());
+                    }
+                    Some(rows)
+                } else {
+                    let folder = self
+                        .subtree_sel
+                        .clone()
+                        .or_else(|| self.folders.get(self.selected_folder).cloned())
+                        .unwrap_or_default();
+                    if folder.is_empty() {
+                        // 没选中目录:同样不回落全量,这一页就是空的。
+                        Some(Vec::new())
+                    } else {
+                        Some(
+                            timeline::load_dir_rows(
+                                &self.store,
+                                &folder,
+                                self.sort_by,
+                                self.sort_rev,
+                                &self.filters,
+                            )
+                            .unwrap_or_default(),
+                        )
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[track_caller]
     fn rebuild(&mut self) {
         let diag_on = crate::diag::enabled();
+        if diag_on {
+            let caller = std::panic::Location::caller();
+            crate::diag::log(
+                "rebuild.call",
+                &format!("{}:{}", caller.file(), caller.line()),
+            );
+        }
         let t_q = std::time::Instant::now();
         // 时间线视图且开了分块加载:只装已加载月份的行,其余月份
         // 只画分组头(见 `ViewKind::Timeline` 渲染分支)。
@@ -5491,21 +5566,74 @@ impl App {
         } else {
             Vec::new()
         };
-        // 排序与过滤都在 SQL 侧完成:rows 即"当前视图该显示的行",
-        // UI 层不再拿全表二次排序(大图库下每帧搬全表不可接受)。
-        let rows = timeline::load_query(
-            &self.store,
-            self.sort_by,
-            self.sort_rev,
-            &self.filters,
-            &month_keys,
-        )
-        .unwrap_or_default();
+        // 首页首帧:rows 只装要显示的若干张,SQL 侧限流。其余视图与
+        // 需要全量的入口(切视图、搜索)仍走完整的排序过滤取数。
+        let light = self.rows_light && self.view == ViewKind::Recent;
+        // 重复组要在这之前算好:取行要用它的成员 id。
+        if self.dups_dirty && self.view == ViewKind::Duplicates {
+            self.dups = if self.dup_near {
+                timeline::dup_groups_near(&self.store, NEAR_DUP_DIST).unwrap_or_default()
+            } else {
+                timeline::dup_groups(&self.store).unwrap_or_default()
+            };
+            self.dups_dirty = false;
+        }
+        // 按需视图的目录清单不依赖行集,先取好:左侧目录树要全库的
+        // 目录骨架,`scoped_rows` 也要靠它定位默认选中的目录。
+        let scoped_view = !self.force_full
+            && matches!(
+                self.view,
+                ViewKind::Folder | ViewKind::Duplicates | ViewKind::Albums
+            );
+        if scoped_view {
+            self.folders = timeline::folder_index(&self.store)
+                .into_iter()
+                .map(|(d, _, _)| d)
+                .collect();
+        }
+        // 平铺模式首次进文件夹视图:先装第一个目录。
+        // 启动直入视图不经过 `set_view`,`loaded_folders` 会是空的,
+        // 那样平铺出来是一页占位、一个照片都没有。
+        if self.view == ViewKind::Folder && self.folder_show_all && self.loaded_folders.is_empty() {
+            if let Some(first) = self.folders.first().cloned() {
+                self.loaded_folders.push(first);
+            }
+        }
+        // 文件夹/重复/相簿三个视图只装自己要显示的行,不为看不见的整库付费。
+        // `force_full` 置位时(语义搜索要扫全库)按需让路。
+        let scoped = if self.force_full { None } else { self.scoped_rows() };
+        let is_scoped = scoped.is_some();
+        let rows = if light {
+            let roots: Vec<String> = self
+                .store
+                .list_watched()
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            timeline::load_recent_rows(&self.store, &roots, RECENT_LIMIT * 3).unwrap_or_default()
+        } else if let Some(v) = scoped {
+            v
+        } else {
+            timeline::load_query(
+                &self.store,
+                self.sort_by,
+                self.sort_rev,
+                &self.filters,
+                &month_keys,
+            )
+            .unwrap_or_default()
+        };
         if diag_on {
             crate::diag::span(
                 "rebuild.query",
                 t_q.elapsed().as_millis(),
-                &format!("rows={} months={}", rows.len(), month_keys.len()),
+                &format!(
+                    "rows={} months={} light={} scoped={}",
+                    rows.len(),
+                    month_keys.len(),
+                    light,
+                    is_scoped
+                ),
             );
         }
         let t_rest = std::time::Instant::now();
@@ -5547,10 +5675,18 @@ impl App {
                 folders.push(f);
             }
         }
-        self.folders = folders;
-        let alive: BTreeSet<i64> = rows.iter().map(|r| r.id).collect();
-        self.texs.retain(&alive);
-        self.sel.retain(|id| alive.contains(id));
+        // 按需集的目录清单已在取行前取好(全库骨架,见上),这里不覆盖。
+        if !is_scoped {
+            self.folders = folders;
+        }
+        // 轻量集/按需集只覆盖本视图的成员,不能拿它去裁纹理缓存与跨视图选中。
+        if !light && !is_scoped {
+            let alive: BTreeSet<i64> = rows.iter().map(|r| r.id).collect();
+            self.texs.retain(&alive);
+            self.sel.retain(|id| alive.contains(id));
+        }
+        self.rows_light = light;
+        self.rows_scoped = is_scoped;
         self.rows = rows;
         self.id_row = self
             .rows
@@ -5560,8 +5696,11 @@ impl App {
             .collect();
         self.refresh_recent();
         // 重复组是全表扫描(近似档还带 O(n²)):不进每次 rebuild,
-        // 进入重复视图时懒算(见 ViewKind::Duplicates 渲染分支)。
-        self.dups_dirty = true;
+        // 进入重复视图时再算(见 `rebuild` 开头)。刚算过就别再标脏,
+        // 否则每次重建都白扫一遍全表。
+        if self.view != ViewKind::Duplicates {
+            self.dups_dirty = true;
+        }
         self.tags = timeline::all_tags(&self.store).unwrap_or_default();
         if self.selected_folder >= self.folders.len() {
             self.selected_folder = 0;
@@ -5589,18 +5728,31 @@ impl App {
     fn refresh_recent(&mut self) {
         let watched = self.store.watched_stats();
         let roots: Vec<String> = watched.iter().map(|(p, _)| p.clone()).collect();
-        let ids = timeline::load_recent(&self.store, &roots, RECENT_LIMIT * 3).unwrap_or_default();
         let mut recent = Vec::with_capacity(RECENT_LIMIT);
-        for id in ids {
-            let Some(&i) = self.id_row.get(&id) else {
-                continue;
-            };
-            if self.rows[i].parent.is_empty() {
-                continue;
+        if self.rows_light {
+            // 轻量集的取数口径与 `load_recent` 相同(含排序),直接取前若干行。
+            for (i, r) in self.rows.iter().enumerate() {
+                if r.parent.is_empty() {
+                    continue;
+                }
+                recent.push(i);
+                if recent.len() >= RECENT_LIMIT {
+                    break;
+                }
             }
-            recent.push(i);
-            if recent.len() >= RECENT_LIMIT {
-                break;
+        } else {
+            let ids = timeline::load_recent(&self.store, &roots, RECENT_LIMIT * 3).unwrap_or_default();
+            for id in ids {
+                let Some(&i) = self.id_row.get(&id) else {
+                    continue;
+                };
+                if self.rows[i].parent.is_empty() {
+                    continue;
+                }
+                recent.push(i);
+                if recent.len() >= RECENT_LIMIT {
+                    break;
+                }
             }
         }
         self.recent_date = cn_date(&timeline::group_date(&self.rows, &recent));
@@ -5787,20 +5939,115 @@ impl App {
         if self.view == v && self.page == PageKind::Library {
             return;
         }
-        let from_timeline = self.view == ViewKind::Timeline;
         self.view = v;
+        // 换视图就退出「强制全量」:上一视图留下的全量行集不必一直背着。
+        self.force_full = false;
         // 进时间线视图:分块加载只从第一个月份开始,其余滚到再补。
         if v == ViewKind::Timeline && self.lazy_months {
             self.loaded_months.clear();
         }
+        // 平铺文件夹同样按目录分块:进视图先装第一个目录,其余滚到再补。
+        if v == ViewKind::Folder {
+            self.loaded_folders.clear();
+            if self.folder_show_all {
+                if let Some(first) = self.folders.first().cloned() {
+                    self.loaded_folders.push(first);
+                }
+            }
+        }
         self.nav_open_drawer = Some(drawer_key(v));
         self.page = PageKind::Library;
         self.push_nav();
-        // 分块时 rows 只装了已加载月份:离开时间线要整库复原,
-        // 进入时间线要缩回首月(否则首帧又把全库装一遍)。
-        if self.lazy_months && (from_timeline || v == ViewKind::Timeline) {
+        // 每次换视图都要重取行:行集口径跟着视图变(首页轻量集 / 时间线已加载月份 /
+        // 文件夹·重复·相簿的按需集 / 其余全库)。取数已按视图收窄,
+        // 切到文件夹这类只装子树的视图不再为整库付费。
+        self.rebuild();
+    }
+
+    /// 把行集扩回全量(需要 id_row 覆盖全库的入口先调)。
+    fn ensure_full_rows(&mut self) {
+        // 置位:按需取数会让路,否则 rebuild 又把行集缩回视图自己的那一小撮。
+        self.force_full = true;
+        if self.rows_light || self.rows_scoped {
+            self.rows_light = false;
+            self.rows_scoped = false;
             self.rebuild();
         }
+    }
+
+    /// 后台清掉派生作用域外的索引(用户主动发起,不动磁盘文件)。
+    fn start_purge_scope(&mut self) {
+        if self.purge_rx.is_some() {
+            return;
+        }
+        let store = self.store.clone();
+        let (tx, rx) = mpsc::channel();
+        self.purge_rx = Some(rx);
+        self.status = t("正在清理作用域外的索引…").into();
+        std::thread::spawn(move || {
+            let rows = store.out_of_scope_rows();
+            let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+            let done = store.purge_rows(ids, true).unwrap_or(0);
+            let _ = tx.send(done);
+        });
+    }
+
+    /// 空闲后才发起的开机自动工作:续扫、对账、缓存搬迁与孤儿 GC。
+    fn run_deferred_startup(&mut self, ctx: &egui::Context) {
+        if !self.deferred_startup {
+            return;
+        }
+        // 事件循环靠 repaint 驱动:无交互时可能休眠,首启扫描会永远等不到
+        // idle 放行的帧。这里低频续帧,确保闸门打开后马上有人来取活。
+        if !crate::idle::idle() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        self.deferred_startup = false;
+        let pending = self.store.pending_scans();
+        crate::diag::log(
+            "startup.scan-decision",
+            &format!(
+                "pending={} scanned_roots={}",
+                pending.len(),
+                self.store.list_watched().len()
+            ),
+        );
+        if !pending.is_empty() {
+            let roots: Vec<PathBuf> = pending.iter().map(|(r, _)| PathBuf::from(r)).collect();
+            let scope = if pending.len() == 1 {
+                t_with("续扫 {p1}", &[("p1", (pending[0].0).to_string())])
+            } else {
+                t_with(
+                    "续扫 {p1} 个上次中断的目录",
+                    &[("p1", (pending.len()).to_string())],
+                )
+            };
+            self.start_scan_roots(roots, &scope);
+        } else if self.store.scope_initialized() {
+            let roots = self.store.list_watched();
+            if !roots.is_empty() {
+                self.start_scan_roots_ext(roots, t("启动对账"), true);
+            }
+        }
+        let purged = self
+            .store
+            .hard_purged
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let need_gc = purged > 0 || self.store.get_setting("thumb_gc_v1").is_none();
+        let store = self.store.clone();
+        let gctx = ctx.clone();
+        std::thread::spawn(move || {
+            crate::win::set_current_thread_priority(crate::win::Priority::BelowNormal);
+            crate::db::auto_relocate_system_cache();
+            if need_gc {
+                let root = crate::db::cache_dir();
+                let _ = crate::thumbs::gc_orphans(&store, &root);
+                let _ = crate::thumbs::gc_missing_tiers(&store, &root);
+                let _ = store.set_setting("thumb_gc_v1", "1");
+            }
+            gctx.request_repaint();
+        });
     }
 
     /// 后退一站(工具栏左箭头 / Alt+←)。
@@ -11839,6 +12086,7 @@ impl App {
                         &[("folder", folder_owned.clone()), ("n", n.to_string())],
                     )
                 })
+                .map(|s| (s, true))
                 .map_err(|e| e.to_string());
             let _ = tx.send(r);
         });
@@ -11899,6 +12147,7 @@ impl App {
             let r = store
                 .backup_to(&dest)
                 .map(|_| t_with("索引已备份到 {p1}", &[("p1", (dest.display()).to_string())]))
+                .map(|s| (s, true))
                 .map_err(|e| e.to_string());
             let _ = tx.send(r);
         });
@@ -11976,7 +12225,7 @@ impl App {
                     &[("p1", errs.len().to_string())],
                 ));
             }
-            let _ = tx.send(Ok(msg));
+            let _ = tx.send(Ok((msg, true)));
         });
     }
 
@@ -11994,6 +12243,7 @@ impl App {
             let r = store
                 .compact()
                 .map(|_| t("索引已压缩(VACUUM)").to_string())
+                .map(|s| (s, true))
                 .map_err(|e| e.to_string());
             let _ = tx.send(r);
         });
@@ -12012,7 +12262,7 @@ impl App {
         self.maint_rx = Some(rx);
         self.status = t("正在从 XMP 导入标签/星标…").into();
         std::thread::spawn(move || {
-            let r = (|| -> anyhow::Result<String> {
+            let r = (|| -> anyhow::Result<(String, bool)> {
                 if reset {
                     store.write(|conn| -> anyhow::Result<()> {
                         conn.execute("UPDATE photos SET xmp_imported=0", [])?;
@@ -12020,9 +12270,12 @@ impl App {
                     })?;
                 }
                 let (stars, tagged) = timeline::import_xmp_batch(&store, 1_000_000)?;
-                Ok(t_with(
-                    "XMP 导入完成:{stars} 张星标,{tagged} 张标签",
-                    &[("stars", stars.to_string()), ("tagged", tagged.to_string())],
+                Ok((
+                    t_with(
+                        "XMP 导入完成:{stars} 张星标,{tagged} 张标签",
+                        &[("stars", stars.to_string()), ("tagged", tagged.to_string())],
+                    ),
+                    stars + tagged > 0,
                 ))
             })()
             .map_err(|e| e.to_string());
@@ -12106,6 +12359,7 @@ impl App {
                         &[("p1", (v.len()).to_string())],
                     )
                 })
+                .map(|s| (s, true))
                 .map_err(|e| e.to_string());
             let _ = tx.send(r);
         });
@@ -12262,17 +12516,83 @@ impl App {
     /// `by_folder` 每行都要 clone 一个目录串,`group_date` 每组再扫一遍行,
     /// 逐帧重跑大图库会掉帧 —— 只在图库版本(rows_gen)变化时重算。
     /// 借出后由调用方在同一帧末尾归还(与 `months` / `folder_cells` 同一套路)。
-    fn take_folder_groups(&mut self) -> Vec<(String, Vec<usize>, String)> {
+    fn take_folder_groups(&mut self) -> Vec<(String, Vec<usize>, String, usize)> {
         if self.folder_groups.0 != self.rows_gen {
-            let groups = timeline::by_folder(&self.rows);
-            let mut dated = Vec::with_capacity(groups.len());
-            for (folder, idxs) in groups {
+            // 组清单覆盖全库(张数与代表来自聚合查询),行下标只给已加载的目录:
+            // 平铺不该为看不见的目录先付一遍取行。
+            // 用有序表:目录顺序要稳定,哈希表的迭代顺序每次都不一样,
+            // 平铺的目录块会跟着每次重建乱跳。
+            let counts: std::collections::BTreeMap<String, usize> =
+                timeline::folder_index(&self.store)
+                    .into_iter()
+                    .map(|(d, _, n)| (d, n))
+                    .collect();
+            let loaded: std::collections::HashMap<String, Vec<usize>> =
+                timeline::by_folder(&self.rows).into_iter().collect();
+            let mut dated = Vec::with_capacity(counts.len());
+            for (folder, n) in counts {
+                let idxs = loaded.get(&folder).cloned().unwrap_or_default();
                 let date = timeline::group_date(&self.rows, &idxs);
-                dated.push((folder, idxs, date));
+                dated.push((folder, idxs, date, n));
             }
             self.folder_groups = (self.rows_gen, dated);
         }
         std::mem::take(&mut self.folder_groups.1)
+    }
+
+    /// 平铺补载:只取新增目录的行,追加到现有行集。
+    ///
+    /// 不走 `rebuild`:重建会把已加载目录的行重取一遍,滚过十几个目录后
+    /// 每补一个目录都要付一遍全量取行,越滚越慢。
+    fn extend_folder_rows(&mut self, dirs: Vec<String>) {
+        let mut rows = Vec::new();
+        let mut per_dir: Vec<(String, Vec<usize>)> = Vec::new();
+        for d in &dirs {
+            let before = rows.len();
+            rows.extend(
+                timeline::load_parent_rows(
+                    &self.store,
+                    d,
+                    self.sort_by,
+                    self.sort_rev,
+                    &self.filters,
+                )
+                .unwrap_or_default(),
+            );
+            per_dir.push((d.clone(), (before..rows.len()).collect()));
+        }
+        if rows.is_empty() {
+            return;
+        }
+        self.loaded_folders.extend(dirs);
+        self.rows.extend(rows);
+        self.id_row = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id, i))
+            .collect();
+        // 网格高度按同一套行布局算:视口外的目录要靠它占位,
+        // 算不出高度滚动条就会比实际内容短一截。
+        let base = self.thumb_tier.size() as f32;
+        let gap: f32 = 14.0;
+        let avail = self.folder_avail_w;
+        for (d, idxs) in per_dir {
+            let layout = thumb_rows(&self.rows, &idxs, avail, base, gap);
+            let cap = if self.thumb_captions { 20.0 } else { 0.0 };
+            let h: f32 = layout.iter().map(|r| r.h + 8.0 + cap + gap).sum::<f32>()
+                - gap.max(0.0);
+            self.folder_grid_h.insert(d, h.max(0.0));
+        }
+        if crate::diag::enabled() {
+            crate::diag::log(
+                "folder.extend",
+                &format!("dirs={} rows={}", self.loaded_folders.len(), self.rows.len()),
+            );
+        }
+        // 行集变了:分组缓存靠这个代号失效,下一帧重算分组下标。
+        self.rows_gen = self.rows_gen.wrapping_add(1);
+        self.pending_thumbs = self.rows.iter().filter(|r| r.thumb_ok == 0).count();
     }
 
     /// 由 `folders` 反推目录树并接管展开状态(树本体见 `build_folder_tree`)。
@@ -12281,6 +12601,13 @@ impl App {
         let mut rep: HashMap<String, i64> = HashMap::new();
         for r in &self.rows {
             rep.entry(folder_of(&r.path)).or_insert(r.id);
+        }
+        // 按需集只装了视图里那几行,代表照片覆盖不全目录 —— 目录树要每个
+        // 目录都有代表(树上显示缩略图),单独走一次聚合查询补齐。
+        if self.rows_scoped {
+            for (d, id, _) in timeline::folder_index(&self.store) {
+                rep.entry(d).or_insert(id);
+            }
         }
         let (nodes, roots) = build_folder_tree(&self.folders, &rep);
         // 展开状态:丢掉已不存在的目录,盘根默认摊开,选中项的祖先链补开。
@@ -12440,6 +12767,8 @@ impl App {
                         self.folder_show_all = false;
                         self.enter_dir(&path);
                         self.tree_reveal(&path);
+                        // 按需取数:行的范围跟着选中目录变,换目录要重取。
+                        self.rebuild();
                     }
                     // 中间层目录:点名字 = 选中该子树,中间栏聚合显示
                     // 本目录 + 全部子孙目录的照片;已选中时再点 = 展开/收起。
@@ -12455,6 +12784,7 @@ impl App {
                             self.folder_show_all = false;
                             self.enter_dir(&path);
                             self.tree_reveal(&path);
+                            self.rebuild();
                         }
                     }
                 }
@@ -12523,6 +12853,8 @@ impl App {
                     if icon_toggle(ui, "images", &tip, self.folder_show_all) {
                         self.folder_show_all = true;
                         self.subtree_sel = None;
+                        // 平铺全部文件夹要整库的行,按需集得扩回去。
+                        self.rebuild();
                     }
                 },
             );
@@ -12543,6 +12875,7 @@ impl App {
                     // 这里漏掉就让两种文件夹视图行为不一致。
                     self.enter_dir(f);
                     self.tree_reveal(f);
+                    self.rebuild();
                 }
             }
         }
@@ -12563,6 +12896,7 @@ impl App {
                     Ok(aid) => {
                         self.sel_album = Some(aid);
                         self.album_input.clear();
+                        self.rebuild();
                     }
                     Err(e) => {
                         self.fx_msg =
@@ -12587,6 +12921,7 @@ impl App {
                     .clicked()
                 {
                     self.sel_album = Some(aid);
+                    self.rebuild();
                 }
                 if is_person {
                     ui.label(egui::RichText::new(t("人物")).weak().small());
@@ -12634,6 +12969,7 @@ impl App {
             if ui.button(t("删除当前相簿")).clicked() {
                 let _ = self.store.album_delete(a);
                 self.sel_album = None;
+                self.rebuild();
             }
         }
     }
@@ -13076,6 +13412,7 @@ impl App {
         {
             let q = self.input_query.trim().to_string();
             if !q.is_empty() {
+                self.ensure_full_rows();
                 self.start_clip_search(q);
             }
         }
@@ -13375,6 +13712,8 @@ impl App {
             }
             self.set_view(ViewKind::Folder);
             self.folder_show_all = false;
+            // 已经在文件夹视图时 `set_view` 不重建,行的范围要跟着选中目录变。
+            self.rebuild();
             if act_play {
                 // 预览停在别的文件夹时,start_slideshow 会接着放那张不相关的;
                 // 不在本组范围内就清掉,让它从本组第一张起步。
@@ -13811,6 +14150,9 @@ impl App {
         let base = self.thumb_tier.size() as f32;
         let gap: f32 = 14.0;
         let avail = ui.available_width();
+        // 记住本帧的可用宽度:平铺补载时要按同一宽度算网格高度,
+        // 视口外的目录才能占对高度。
+        self.folder_avail_w = avail;
         // 内容指纹:选择切换不走 rebuild,同长度不同成员必须失配。
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash_slice(cells, &mut hasher);
@@ -15742,13 +16084,49 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 交互冷却:任何输入都刷新后台闸门,让派生任务先让路。
+        let (interacted, wheel) = ctx.input(|i| {
+            let wheel = i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }));
+            (
+                wheel
+                    || !i.events.is_empty()
+                    || i.pointer.primary_clicked()
+                    || i.pointer.secondary_clicked()
+                    || !i.keys_down.is_empty(),
+                wheel,
+            )
+        });
+        if interacted {
+            crate::idle::note_interaction();
+        }
+        if wheel {
+            self.user_scrolled = true;
+            if crate::diag::enabled() {
+                crate::diag::log("input.wheel", "");
+            }
+        }
+        crate::idle::set_preview(self.preview.is_some());
+        self.run_deferred_startup(ctx);
+        if let Some(rx) = &self.purge_rx {
+            if let Ok(n) = rx.try_recv() {
+                self.purge_rx = None;
+                self.status = t_with(
+                    "已清理作用域外的 {n} 条索引(原文件未动)",
+                    &[("n", n.to_string())],
+                );
+                self.rebuild();
+            }
+        }
         // 帧间隔看门狗:上一帧到这一帧的间隔就是界面「卡住」的时长。
         // 只在超过阈值时落一行,免得空闲期的定时重绘把日志刷满。
         if crate::diag::enabled() {
             let now = std::time::Instant::now();
             if let Some(prev) = self.last_frame {
                 let gap = now.duration_since(prev).as_millis();
-                if gap >= 300 {
+                if gap >= 300 && interacted {
                     crate::diag::log(
                         "frame.stall",
                         &format!(
@@ -15797,7 +16175,7 @@ impl eframe::App for App {
         // 后台接着扫(范围沿用已记住的选择);只查一次,模型缺失不弹下载窗。
         // 待办上万时不自动跑 —— 那是重跑整库,得用户自己点。
         #[cfg(feature = "ai")]
-        if !self.face_resume_done {
+        if !self.face_resume_done && crate::idle::idle() {
             self.face_resume_done = true;
             if self.face_rx.is_none() {
                 if crate::faces::should_resume(&self.store) {
@@ -15913,6 +16291,12 @@ impl eframe::App for App {
                         msg
                     }
                 };
+                // 扫描入库改变了派生作用域的账:把新行的 rich_state 从 0
+                // 提升到 1/2/3,否则派生队列永远取不到这些行。
+                if !r.cancelled {
+                    let gate = crate::db::ScopeGate::load(&self.store);
+                    let _ = self.store.reconcile_rich_state(&gate);
+                }
                 self.rebuild();
                 #[cfg(feature = "ai")]
                 if ai_enqueue {
@@ -16164,11 +16548,14 @@ impl eframe::App for App {
         if let Some(rx) = &self.maint_rx {
             if let Ok(res) = rx.try_recv() {
                 self.maint_rx = None;
-                self.status = match res {
-                    Ok(msg) => msg,
-                    Err(e) => t_with("维护失败: {e}", &[("e", e.to_string())]),
+                let (msg, refresh) = match res {
+                    Ok(v) => v,
+                    Err(e) => (t_with("维护失败: {e}", &[("e", e.to_string())]), true),
                 };
-                self.rebuild();
+                self.status = msg;
+                if refresh {
+                    self.rebuild();
+                }
             }
         }
         if self.maint_rx.is_some() {
@@ -17106,6 +17493,10 @@ impl eframe::App for App {
                                 self.start_compact();
                                 ui.close();
                             }
+                            if ui.button(t("清理作用域外的索引…")).clicked() {
+                                self.show_purge_scope = true;
+                                ui.close();
+                            }
                             if ui.button(t("照片备份集…")).clicked() {
                                 self.backup_sets = self.store.backup_set_list();
                                 self.backup_confirm = None;
@@ -17640,6 +18031,9 @@ impl eframe::App for App {
                         let mut changed = false;
                         let clip = ui.clip_rect();
                         let band = 600.0f32;
+                        // 用户没滚过滚轮就不预取:否则首月下面的占位组接连
+                        // 落进预取带,启动时连着 rebuild 好几次。
+                        let prefetch = self.user_scrolled;
                         let mut y = ui.cursor().top();
                         for (key, idxs, file_time, count) in &months {
                             let loaded = !lazy || self.loaded_months.iter().any(|k| k == key);
@@ -17668,7 +18062,8 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                             let head_h = ui.cursor().top() - y;
                             let now_loaded = loaded
-                                || (y + head_h + 60.0 >= clip.min.y - band
+                                || (prefetch
+                                    && y + head_h + 60.0 >= clip.min.y - band
                                     && y <= clip.max.y + band);
                             if now_loaded && !idxs.is_empty() {
                                 // 已加载且有行:正常画格子。
@@ -17701,15 +18096,8 @@ impl eframe::App for App {
                         }
                     }
                     ViewKind::Duplicates => {
-                        if self.dups_dirty {
-                            self.dups = if self.dup_near {
-                                timeline::dup_groups_near(&self.store, NEAR_DUP_DIST)
-                                    .unwrap_or_default()
-                            } else {
-                                timeline::dup_groups(&self.store).unwrap_or_default()
-                            };
-                            self.dups_dirty = false;
-                        }
+                        // 重复组在 `rebuild` 里就算好了(取行要用它),
+                        // 这里只负责画。
                         if self.dups.is_empty() {
                             ui.label(if self.dup_near {
                                 t("没有检测到重复或近似重复")
@@ -18080,17 +18468,80 @@ impl eframe::App for App {
                         if self.folder_show_all {
                             // 平铺图库:一次铺开所有文件夹,
                             // 每个文件夹一个相册组头 + 一组逐行缩略图。
-                            let groups = self.take_folder_groups();
-                            for (folder, idxs, date) in &groups {
-                                self.album_label(ui, folder, date, idxs.len());
-                                ui.add_space(4.0);
-                                self.photo_grid(ui, &format!("fb-{folder}"), idxs);
+                            // 组头覆盖全库(张数走聚合查询),行按目录分块:
+                            // 未加载的目录滚到预取带附近再补。
+                            //
+                            // 视口外的目录只按高度占位、不真画:全库几千个目录,
+                            // 每帧都画一遍会把帧率拖垮,滚动追不上补载。
+                            // 占位高度要准(组头高 + 已加载网格高),
+                            // 否则滚动条长度与实际位置对不上。
+                            let mut groups = self.take_folder_groups();
+                            let mut new_dirs: Vec<String> = Vec::new();
+                            let band = 600.0f32;
+                            // 视口位置:ScrollArea 内的光标纵坐标是「视口坐标」
+                            // (内容位置减滚动偏移再加视口顶),裁剪矩形也是同一套,
+                            // 两者直接比即可(混用内容坐标会永远判不中)。
+                            let clip = ui.clip_rect();
+                            let mut y = ui.cursor().top();
+                            let mut pending = 0usize;
+                            let mut viewport_taken = false;
+                            for (gi, (folder, idxs, date, count)) in groups.iter_mut().enumerate() {
+                                let loaded = !idxs.is_empty();
+                                let grid_h = self.folder_grid_h.get(folder).copied().unwrap_or(0.0);
+                                let head_h = self.folder_head_h;
+                                // 视口内的组照画。第一组无条件画:组头高度靠它量出来,
+                                // 量不到就定不下视口外那些组该占多高,滚动条会一直是短的。
+                                let in_view = gi == 0 || (y >= clip.min.y - 4.0 && y <= clip.max.y);
+                                if in_view {
+                                    let g0 = ui.cursor().top();
+                                    self.album_label(ui, folder, date, *count);
+                                    ui.add_space(4.0);
+                                    // 组头高度量一次就够(所有组头同款)。
+                                    self.folder_head_h = ui.cursor().top() - g0;
+                                    if loaded {
+                                        self.photo_grid(ui, &format!("fb-{folder}"), idxs);
+                                        // 网格高度量下来:视口外的这个目录要按它占位。
+                                        let gh = ui.cursor().top() - g0 - self.folder_head_h;
+                                        self.folder_grid_h.insert(folder.clone(), gh);
+                                    } else if !viewport_taken
+                                        && !self.loaded_folders.iter().any(|d| d == folder)
+                                    {
+                                        // 视口内的目录:加载后下一帧就有照片。
+                                        // 一帧只补一个:补上的目录网格很高,
+                                        // 一次补一串会让画面连着跳。
+                                        new_dirs.push(folder.clone());
+                                        viewport_taken = true;
+                                    }
+                                } else {
+                                    // 视口外:只占位,不画(免得把内容插到已看过的位置上)。
+                                    // 顺带预取视口下方不远处的未加载目录:
+                                    // 一个目录的网格能比视口高几十倍,组头会被整段跨过,
+                                    // 所以按「离视口下沿多远」挑,而不是按「组头在不在视口里」。
+                                    // 距离上限不能省:补上的目录会把后面的组头顶到几万像素外,
+                                    // 不设限就会每帧补两个,一路补完整库。
+                                    if y > clip.max.y
+                                        && y < clip.max.y + band
+                                        && pending < 2
+                                        && !loaded
+                                        && !self.loaded_folders.iter().any(|d| d == folder)
+                                    {
+                                        new_dirs.push(folder.clone());
+                                        pending += 1;
+                                    }
+                                    ui.add_space(head_h + grid_h);
+                                }
+                                y = ui.cursor().top();
                                 ui.add_space(16.0);
+                                y += 16.0;
                             }
-                            if self.rows.is_empty() {
+                            if new_dirs.is_empty() && self.rows.is_empty() {
                                 crate::theme::empty_state(ui, t("图库里还没有照片,或当前过滤把照片都滤掉了。"));
                             }
                             self.folder_groups.1 = groups;
+                            if !new_dirs.is_empty() {
+                                self.extend_folder_rows(new_dirs);
+                                ctx.request_repaint();
+                            }
                             return;
                         }
                         // 选中目录:左栏树点中的子树根(可为本目录+全部子孙的递归聚合)
@@ -18190,9 +18641,17 @@ impl eframe::App for App {
                     }
                 }
             });
-            // 把本帧的实际滚动偏移 / 视口高 / 内容高记下来,
-            // 下一帧用来算逐帧质心位移(缩略图质心位移算法)。
-            self.last_scroll_y = out.state.offset.y;
+        // 把本帧的实际滚动偏移 / 视口高 / 内容高记下来,
+        // 下一帧用来算逐帧质心位移(缩略图质心位移算法)。
+        self.last_scroll_y = out.state.offset.y;
+        // 滚动埋点限频:每帧记一行会淹掉日志,只记跳了一截的位置。
+        if crate::diag::enabled() && (out.state.offset.y - self.scroll_logged_y).abs() > 200.0 {
+            self.scroll_logged_y = out.state.offset.y;
+            crate::diag::log(
+                "view.scroll",
+                &format!("y={:.0} content={:.0}", out.state.offset.y, out.content_size.y),
+            );
+        }
             self.last_viewport_h = out.inner_rect.height();
             self.last_content_h = out.content_size.y;
         });
@@ -19015,6 +19474,36 @@ impl eframe::App for App {
                     ui.label(t("右键          照片上下文菜单"));
                 });
             self.show_shortcuts = open;
+        }
+
+        if self.show_purge_scope {
+            let mut open = true;
+            let mut close = false;
+            let mut confirm = false;
+            egui::Window::new(t("清理作用域外的索引"))
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(t("将删除所有不在派生作用域内的照片索引及旁表记录,磁盘上的原文件不会动。"));
+                    ui.small(t("作用域 = 首启登记的目录 + 你亲手导入或点开的目录;移出过的目录也算不在作用域内。"));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t("取消")).clicked() {
+                            close = true;
+                        }
+                        if ui.button(t("确认清理")).clicked() {
+                            confirm = true;
+                            close = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.start_purge_scope();
+            }
+            if close {
+                open = false;
+            }
+            self.show_purge_scope = open;
         }
 
         self.help_ui(ctx);
