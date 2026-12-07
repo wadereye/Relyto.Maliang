@@ -6694,14 +6694,23 @@ impl App {
             self.sel.iter().copied().collect()
         };
         let mut jobs = Vec::with_capacity(ids.len());
+        let mut failed = 0usize;
         for id in ids {
-            let _ = timeline::set_star(&self.store, id, star);
+            if timeline::set_star(&self.store, id, star).is_err() {
+                failed += 1;
+                continue;
+            }
             if let Some(r) = self.rows.iter_mut().find(|r| r.id == id) {
                 r.star = star;
                 jobs.push((id, r.path.clone(), star));
             }
         }
         self.queue_xmp_sync(jobs);
+        if failed > 0 {
+            self.status =
+                t_with("{p1} 张照片设置星标失败(数据库写入未生效)", &[("p1", failed.to_string())])
+                    .into();
+        }
     }
 
     /// 编辑 > 从图库中移除:只删索引,不删磁盘文件(有确认窗)。
@@ -10077,6 +10086,7 @@ impl App {
     /// 单张加标签 + XMP 后台同步(抽屉标签页与 AI 自动标签采纳共用)。
     fn add_tag_sync_xmp(&mut self, id: i64, tag: &str) {
         if timeline::add_tag(&self.store, id, tag).is_err() {
+            self.status = t_with("添加标签失败:{e}", &[("e", "数据库写入未生效".into())]);
             return;
         }
         self.tags = timeline::all_tags(&self.store).unwrap_or_default();
@@ -10133,7 +10143,10 @@ impl App {
                                 ui.painter().rect_filled(rect, 1.0, col);
                             }
                             if ui.small_button(format!("{t} ✕")).clicked() {
-                                let _ = timeline::remove_tag(&self.store, id, &t);
+                                if timeline::remove_tag(&self.store, id, &t).is_err() {
+                                    self.status = t_with("移除标签失败:{e}", &[("e", "数据库写入未生效".into())]);
+                                    return;
+                                }
                                 self.tags = timeline::all_tags(&self.store).unwrap_or_default();
                                 if let Some(r) = self.rows.iter().find(|r| r.id == id) {
                                     let job = vec![(id, r.path.clone(), r.star)];
@@ -10168,7 +10181,10 @@ impl App {
                 .unwrap_or(0),
         };
         let new = if cur != 0 { 0 } else { 1 };
-        let _ = timeline::set_star(&self.store, id, new);
+        if timeline::set_star(&self.store, id, new).is_err() {
+            self.status = t("设置星标失败:数据库写入未生效").into();
+            return;
+        }
         if let Some(&idx) = self.id_row.get(&id) {
             self.rows[idx].star = new;
         }
@@ -10302,7 +10318,10 @@ impl App {
                         ui.painter().rect_filled(rect, 1.0, col);
                     }
                     if ui.small_button(&n).clicked() {
-                        let _ = timeline::add_tag(&self.store, id, &n);
+                        if timeline::add_tag(&self.store, id, &n).is_err() {
+                            self.status = t_with("添加标签失败:{e}", &[("e", "数据库写入未生效".into())]);
+                            return;
+                        }
                         self.tags = timeline::all_tags(&self.store).unwrap_or_default();
                         if let Some(r) = self.rows.iter().find(|r| r.id == id) {
                             let job = vec![(id, r.path.clone(), r.star)];
