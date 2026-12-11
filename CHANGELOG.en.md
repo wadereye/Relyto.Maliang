@@ -28,6 +28,12 @@ All user-visible changes are documented here, newest first.
   single photo or via batch editing; the XMP import query gained an index and
   no longer scans the full table.
 
+**Video playback**
+
+- Closing the video player now stops the audio client and releases the
+  playback components first, so no audio occupancy or unbalanced component
+  resources are left behind.
+
 ## 0.3.2 (2026-12-07)
 
 This release focuses on eliminating the idle spinning of the background index
