@@ -28,6 +28,12 @@ All user-visible changes are documented here, newest first.
   single photo or via batch editing; the XMP import query gained an index and
   no longer scans the full table.
 
+**Image loading**
+
+- Thumbnails and previews of large JPEGs no longer reconstruct every pixel:
+  the decoder now produces half-, quarter-, or eighth-size output directly,
+  making the first load and generation of very large photos noticeably faster.
+
 **Video playback**
 
 - Closing the video player now stops the audio client and releases the

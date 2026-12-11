@@ -311,10 +311,41 @@ fn downscale(img: image::DynamicImage, size: u32) -> image::DynamicImage {
 /// 而在 4000×3000 的原图上先转一次要多花十几倍的时间与内存。
 ///
 /// 「orientation 6/8 时交换请求宽高」在这里是恒等变换:
-/// `image` crate 不支持缩放解码,而各档的目标框都是正方形,交换宽高不变 ——
+/// 各档的目标框都是正方形,缩放解码也按方框取长边,交换宽高不变 ——
 /// 能省的只有**顺序**这一项。
 fn fit_oriented(img: image::DynamicImage, size: u32, orient: u32) -> image::DynamicImage {
     apply_exif_rotation(downscale(img, size), orient)
+}
+
+/// JPEG 快路:按 DCT 缩放(1/2、1/4、1/8)直接解出小图,参考 Picasa 3。
+fn decode_jpeg_scaled(src: &Path, target: u32) -> Option<image::DynamicImage> {
+    let file = std::fs::File::open(src).ok()?;
+    let mut dec = jpeg_decoder::Decoder::new(std::io::BufReader::new(file));
+    dec.read_info().ok()?;
+    let info = dec.info()?;
+    if !matches!(
+        info.coding_process,
+        jpeg_decoder::CodingProcess::DctSequential | jpeg_decoder::CodingProcess::DctProgressive
+    ) || !matches!(
+        info.pixel_format,
+        jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
+    ) {
+        return None;
+    }
+    // 长边不到目标 2 倍不触发:缩放解码占不到便宜,维持原解码器口径。
+    if (info.width.max(info.height) as u32) < target.saturating_mul(2) {
+        return None;
+    }
+    let req = target.clamp(1, u16::MAX as u32) as u16;
+    let (w, h) = dec.scale(req, req).ok()?;
+    let buf = dec.decode().ok()?;
+    match info.pixel_format {
+        jpeg_decoder::PixelFormat::RGB24 => {
+            image::RgbImage::from_raw(w as u32, h as u32, buf).map(image::DynamicImage::ImageRgb8)
+        }
+        _ => image::GrayImage::from_raw(w as u32, h as u32, buf)
+            .map(image::DynamicImage::ImageLuma8),
+    }
 }
 
 /// 解码基底 + 还需施加的 EXIF 方向(1 = 已摆正,不用再转)。
@@ -325,7 +356,8 @@ fn fit_oriented(img: image::DynamicImage, size: u32, orient: u32) -> image::Dyna
 /// 2. JPEG 内嵌 EXIF 缩略图 —— 相机原图几乎都有,免整图解码;
 /// 3. 相机 RAW → **内嵌 JPEG 预览优先**,Shell 只作最后兜底;
 /// 4. PSD / PSB → 只读文件里的合成图,解不了再借系统缩略图;
-/// 5. 其余格式走 `image`(按魔数分派),方向随图一起交给调用方。
+/// 5. 其余格式走 `image`(按魔数分派),方向随图一起交给调用方;
+///    其中常规 JPEG 先试 DCT 缩放解码(见 [`decode_jpeg_scaled`])。
 ///
 /// 1/2 出的图都已按相机方向摆正(内嵌缩略图与 Shell 缩略图都是),返回 1;
 /// RAW 内嵌预览是个例外:各家相机写预览时转不转不一致,见 [`raw_embedded_preview`]。
@@ -375,6 +407,10 @@ fn decode_base(src: &Path, target: u32) -> Result<(image::DynamicImage, u32)> {
     //    扩展名写着 .jpg、内容其实是 PNG / WebP 的文件到处都是(下载站、客户端
     //    缓存、批量转档都这么干),按扩展名解会把它们全判成坏图立案。
     //    口径与 `scan::image_dimensions` 一致:先猜格式再解;猜不出来才回退扩展名。
+    //    JPEG 先试缩放解码(见 `decode_jpeg_scaled`),不触发再整图解。
+    if let Some(img) = decode_jpeg_scaled(src, target) {
+        return Ok((img, read_rotation(src)));
+    }
     let img = match image::ImageReader::open(src)?
         .with_guessed_format()?
         .decode()
@@ -1833,6 +1869,40 @@ mod tests {
         let junk = dir.join("junk.jpg");
         std::fs::write(&junk, b"this is not an image at all").unwrap();
         assert!(decode_base(&junk, 256).is_err(), "垃圾内容必须仍然失败");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// JPEG 缩放解码:倍率取"解出来仍够目标"的最小档;不触发条件要落回原解码。
+    #[test]
+    fn jpeg_scaled_decode_picks_dct_step() {
+        let dir = std::env::temp_dir().join(format!("maliang-jds-{}", unique_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("big.jpg");
+        let mut buf = Vec::new();
+        image::RgbImage::from_fn(1200, 800, |x, y| image::Rgb([(x / 4) as u8, (y / 3) as u8, 90]))
+            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Jpeg)
+            .unwrap();
+        std::fs::write(&src, &buf).unwrap();
+
+        // 256 档:1/8 出 150 不够,取 1/4 → 300×200。
+        let img = decode_jpeg_scaled(&src, 256).expect("大 JPEG 应走缩放解码");
+        assert_eq!((img.width(), img.height()), (300, 200));
+        // 96 档:1/8 出 150 已够。
+        let small = decode_jpeg_scaled(&src, 96).expect("96 档应走缩放解码");
+        assert_eq!((small.width(), small.height()), (150, 100));
+        // 长边 1200 < 2×1024:占不到便宜,落回原解码。
+        assert!(decode_jpeg_scaled(&src, 1024).is_none());
+        // PNG 不是 JPEG:直接落回。
+        let png = dir.join("a.png");
+        image::RgbImage::from_pixel(600, 400, image::Rgb([1, 2, 3]))
+            .save(&png)
+            .unwrap();
+        assert!(decode_jpeg_scaled(&png, 100).is_none());
+
+        // 走完整入口:基底长边不得低于该档要求(缩放后还要精缩)。
+        let (base, _) = decode_base(&src, 256).unwrap();
+        assert!(base.width().max(base.height()) >= 256, "基底长边要够 256 档用");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
