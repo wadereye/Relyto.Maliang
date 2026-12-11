@@ -1300,6 +1300,35 @@ pub fn tags_of(store: &Store, id: i64) -> Result<Vec<String>> {
     })
 }
 
+/// 批量取多张照片的标签名:名单绑 JSON 数组、SQL 侧 json_each 展开(免逐张 N+1)。
+pub fn tags_of_many(store: &Store, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    for chunk in ids.chunks(4096) {
+        let json = format!(
+            "[{}]",
+            chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let part = store.read(|conn| -> Result<Vec<(i64, String)>> {
+            let mut st = conn.prepare(
+                "SELECT pt.photo_id, t.name FROM photo_tags pt JOIN tags t ON t.id=pt.tag_id
+                 WHERE pt.photo_id IN (SELECT value FROM json_each(?1)) ORDER BY pt.photo_id, t.name",
+            )?;
+            let rows = st
+                .query_map([json.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect::<Vec<_>>();
+            Ok(rows)
+        })?;
+        for (id, name) in part {
+            map.entry(id).or_default().push(name);
+        }
+    }
+    Ok(map)
+}
+
 /// 标签及照片数、颜色(视图 > 标签 左侧列表面板)。
 /// color 对应彩色标签(color:red..gray),None = 无颜色。
 #[derive(Clone, Debug)]
@@ -1490,6 +1519,39 @@ mod tests {
         assert_eq!(tags_of(&store, id).unwrap(), vec!["dog".to_string()]);
         remove_tag(&store, id, "dog").unwrap();
         assert!(tags_of(&store, id).unwrap().is_empty());
+    }
+
+    /// 批量取标签与逐张取等价:多张多标签、无标签照片不占位、空名单返回空表。
+    #[test]
+    fn tags_of_many_matches_one_by_one() {
+        let store = Store::open_mem().unwrap();
+        let a = one_photo(&store);
+        let b = {
+            let c = store.test_conn();
+            c.execute(
+                "INSERT INTO photos(path,parent,mtime,size) VALUES('b.jpg','.',0,0)",
+                [],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let c = {
+            let c = store.test_conn();
+            c.execute(
+                "INSERT INTO photos(path,parent,mtime,size) VALUES('c.jpg','.',0,0)",
+                [],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        add_tag(&store, a, "cat").unwrap();
+        add_tag(&store, a, "dog").unwrap();
+        add_tag(&store, b, "cat").unwrap();
+        let m = tags_of_many(&store, &[a, b, c]).unwrap();
+        assert_eq!(m[&a], vec!["cat".to_string(), "dog".to_string()]);
+        assert_eq!(m[&b], vec!["cat".to_string()]);
+        assert!(!m.contains_key(&c), "无标签照片不应占位");
+        assert!(tags_of_many(&store, &[]).unwrap().is_empty());
     }
 
     /// 视图 > 标签:列表面板计数与过滤查询一致(含未使用标签计数为 0)。

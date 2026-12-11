@@ -6666,13 +6666,19 @@ impl App {
         self.xmp_rx = Some(rx);
         std::thread::spawn(move || {
             let mut failed = 0usize;
+            // 标签一次批量查;整体失败时回退逐张,保持原有"查不到不写"的语义。
+            let ids: Vec<i64> = jobs.iter().map(|(id, _, _)| *id).collect();
+            let tag_map = timeline::tags_of_many(&store, &ids).ok();
             for (id, path, star) in jobs {
-                let tags = match timeline::tags_of(&store, id) {
-                    Ok(tags) => tags,
-                    Err(_) => {
-                        failed += 1;
-                        continue;
-                    }
+                let tags = match &tag_map {
+                    Some(m) => m.get(&id).cloned().unwrap_or_default(),
+                    None => match timeline::tags_of(&store, id) {
+                        Ok(tags) => tags,
+                        Err(_) => {
+                            failed += 1;
+                            continue;
+                        }
+                    },
                 };
                 let meta = crate::xmp::Meta { star, tags };
                 if crate::xmp::write(Path::new(&path), &meta).is_err() {
