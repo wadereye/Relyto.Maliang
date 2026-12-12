@@ -231,6 +231,17 @@ pub fn in_auto_range(store: &Store) -> bool {
     n > 0 && n <= RESUME_AUTO_MAX
 }
 
+/// 续扫决策与待办数:一次全库 COUNT 得出(能否续扫, 待办数)。
+/// 供 UI 低频复查用,避免每帧两次全库 COUNT 拖卡界面。
+pub fn resume_probe(store: &Store) -> (bool, usize) {
+    let n = remaining_count(store);
+    let can = !pending_rebuild(store)
+        && crate::ai::face::Faces::models_present(current_algo(store))
+        && n > 0
+        && n <= RESUME_AUTO_MAX;
+    (can, n)
+}
+
 /// 旧库迁移口径:face_done=1 且算法标识未变,视为已按当前版本处理。
 fn legacy_scanned(store: &Store) -> bool {
     store.get_setting("face_algo_version").map(|v| v == algo_tag(store)).unwrap_or(false)
@@ -3356,6 +3367,7 @@ mod tests {
     fn should_resume_predicate() {
         let store = test_store();
         assert!(!should_resume(&store), "空库无待办,不续扫");
+        assert_eq!(resume_probe(&store).0, should_resume(&store), "空库决策一致");
         store
             .test_conn()
             .execute(
@@ -3369,6 +3381,9 @@ mod tests {
             present,
             "有待办+非重建时,续扫与否应完全取决于模型就位"
         );
+        let (can, n) = resume_probe(&store);
+        assert_eq!(can, should_resume(&store), "resume_probe 决策与 should_resume 一致");
+        assert_eq!(n, remaining_count(&store), "resume_probe 待办数与 remaining_count 一致");
         let fid = insert_face(&store, 1, &[1.0, 0.0, 0.0], 0.5, None);
         store
             .test_conn()

@@ -1066,9 +1066,11 @@ pub struct App {
     /// 人脸扫描范围单选态(true=只常用目录),重建窗用,确认后落库记住。
     #[cfg(feature = "ai")]
     face_scope_common: bool,
-    /// 开机自动续扫只查一次。
+    /// 续扫决策的低频复查时刻(全库 COUNT 贵,不逐帧问)。
     #[cfg(feature = "ai")]
+    face_resume_at: Option<std::time::Instant>,
     /// 开机续扫/对账/缓存维护推迟到空闲后发起。
+    #[cfg(feature = "ai")]
     deferred_startup: bool,
     #[cfg(feature = "ai")]
     face_version_checked: bool,
@@ -3521,6 +3523,8 @@ impl App {
             face_stage: (0, 0, false),
             #[cfg(feature = "ai")]
             face_scope_common,
+            #[cfg(feature = "ai")]
+            face_resume_at: None,
             #[cfg(feature = "ai")]
             deferred_startup: false,
             #[cfg(feature = "ai")]
@@ -16264,22 +16268,27 @@ impl eframe::App for App {
             }
         }
         // 开机自动续扫:待办在「补漏」量级且模型就位、非待重建、无在跑扫描时
-        // 后台接着扫(范围沿用已记住的选择);每帧问一次,闸门没开就一直等,
-        // 不再只查一次错过就等下次启动。模型缺失不弹下载窗。
+        // 后台接着扫(范围沿用已记住的选择);闸门没开就一直等,模型晚就位也能补上。
         // 待办上万时不自动跑 —— 那是重跑整库,得用户自己点。
+        // 决策含全库 COUNT,低频复查(3s)且一次取全,不逐帧阻塞界面。
         #[cfg(feature = "ai")]
-        if crate::idle::idle() && self.face_rx.is_none() {
-            if crate::faces::should_resume(&self.store) {
+        if crate::idle::idle()
+            && self.face_rx.is_none()
+            && self
+                .face_resume_at
+                .map_or(true, |at| std::time::Instant::now() >= at)
+        {
+            self.face_resume_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+            let (can, n) = crate::faces::resume_probe(&self.store);
+            if can {
                 self.start_face_scan();
-            } else {
-                let n = crate::faces::remaining_count(&self.store);
-                if n > crate::faces::RESUME_AUTO_MAX {
-                    crate::diag::log("face.resume-skipped", &format!("remaining={n}"));
-                    self.status = t_with(
-                        "有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始",
-                        &[("n", n.to_string())],
-                    );
-                }
+            } else if n > crate::faces::RESUME_AUTO_MAX {
+                crate::diag::log("face.resume-skipped", &format!("remaining={n}"));
+                self.status = t_with(
+                    "有 {n} 张未做人脸识别,规模较大,已留给人物页手动开始",
+                    &[("n", n.to_string())],
+                );
             }
         }
         // 显示优先:上一帧真正画在屏幕上的目录整批发给后台 worker
