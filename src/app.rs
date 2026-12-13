@@ -1157,12 +1157,6 @@ pub struct App {
     svc_never_ask: bool,
     /// 服务安装/卸载在途(提权子进程最长等 120s,期间不能重复发起)。
     svc_busy: bool,
-    /// 首启范围对话框待示(两档单选,**无取消** —— 必须答一次)。
-    scope_ask: bool,
-    /// 初次设置向导的当前页(0 = 服务说明,1 = 照片范围;两问合一窗分步呈现)。
-    wizard_page: usize,
-    /// 对话框里当前选中的那一档。
-    scope_choice: InitialScope,
     /// 快速查找输入与结果。
     name_query: String,
     name_results: Vec<NameRow>,
@@ -1838,19 +1832,6 @@ impl SvcWant {
             _ => SvcWant::Unasked,
         }
     }
-}
-
-/// 首启范围对话框的两档(全盘完整扫描 / 仅常见目录)。
-///
-/// 这一档决定的是**派生**作用域,不是库的作用域:两档都全盘发现、全盘入库,
-/// 区别只在"哪些目录的图要出缩略图 / 读 EXIF"。没进作用域的行结构列齐全、
-/// 派生列全空,网格里显示成占位,点进去才补。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InitialScope {
-    /// 全盘:每个可扫卷根各落一条意图。
-    Complete,
-    /// 常用目录:我的文档 / 图片 / 桌面(不含视频,用户已拍)。
-    Limited,
 }
 
 /// 近似重复的 dHash Hamming 阈值(64 bit 中 ≤10 不同 ≈ 肉眼难辨)。
@@ -3591,9 +3572,6 @@ impl App {
             svc_ask_grant: false,
             svc_never_ask: false,
             svc_busy: false,
-            scope_ask: false,
-            wizard_page: 0,
-            scope_choice: InitialScope::Complete,
             name_query: String::new(),
             name_results: Vec::new(),
             name_search_ms: 0.0,
@@ -3721,16 +3699,15 @@ impl App {
         // 续扫、对账、缓存搬迁与孤儿 GC 都是自动活:推迟到空闲后统一发起,
         // 首帧只管把首页呈现出来(见 `run_deferred_startup`)。
         self.deferred_startup = true;
-        // 首次启动先问派生作用域(两档单选、无取消,必须答一次)。
-        // 答完才落账 `dir_intent` 并发起首扫;`skip_initial_scan` 偏好短路 ——
-        // 明确说过不要首扫的用户按保守档静默落账,不弹窗。
+        // 首启不再问作用域:默认按常用目录档(文档/图片/桌面)静默落账并发起首扫;
+        // `skip_initial_scan` 偏好只短路首扫,作用域照落。要扩到别的目录去文件夹管理器加。
         if !self.store.scope_initialized() {
-            if self.store.get_setting("skip_initial_scan").as_deref() == Some("1") {
-                self.apply_initial_scope(InitialScope::Limited, false);
-            } else {
-                crate::diag::log("startup.dialog.scope-ask", "");
-                self.scope_ask = true;
-            }
+            let scan = self.store.get_setting("skip_initial_scan").as_deref() != Some("1");
+            crate::diag::log(
+                "startup.scope-silent",
+                if scan { "limited+scan" } else { "limited" },
+            );
+            self.apply_default_scope(scan);
         }
         // 上次点了「重建全部缩略图」但进程中途退出 → 续做完。
         self.resume_force_thumb_update();
@@ -3787,11 +3764,7 @@ impl App {
         self.svc_never_ask = false;
     }
 
-    /// 首启范围落账:写 `dir_intent` + 打标记,按需发起首扫。
-    ///
-    /// `scan=false` 用于 `skip_initial_scan` 偏好短路 —— 作用域照样落账
-    /// (不落账派生门是空的,谁都不出缩略图),只是不发起扫描。
-    /// 授权说明窗正文(向导第 1 页):讲清楚要干什么、要什么权限、能不能撤,
+    /// 授权说明窗正文:讲清楚要干什么、要什么权限、能不能撤,
     /// 两档决定写进 `decided`;勾选态留在 `svc_never_ask` 供窗口层落库。
     #[cfg(windows)]
     fn svc_grant_body(&mut self, ui: &mut egui::Ui, decided: &mut Option<SvcWant>) {
@@ -3852,58 +3825,12 @@ impl App {
         ui.small(t("每次启动都问嫌麻烦就勾上:选「不用全盘快查」或直接关窗,以后不再询问;入口还在,随时能打开。"));
     }
 
-    /// 首启范围窗正文(向导第 2 页):两档单选,**无取消** —— 必须答一次;
-    /// 空账本下派生门谁都不放行,网格全是占位,所以这一页没有跳过。
-    fn scope_ask_body(&mut self, ui: &mut egui::Ui, decided: &mut Option<InitialScope>) {
-        ui.label(t(
-            "整台电脑的文件名都会收进索引 —— 那一步不读文件内容,很快。",
-        ));
-        ui.label(t(
-            "下面这一档只决定**哪些目录要出缩略图、读拍摄信息**,不影响能不能搜到。",
-        ));
-        ui.add_space(12.0);
-        ui.radio_value(&mut self.scope_choice, InitialScope::Complete, t("全盘"));
-        ui.indent("scope_complete_why", |ui| {
-            ui.small(t(
-                "所有磁盘上的图都出缩略图。补齐在后台慢慢跑,眼前的目录优先。",
-            ));
-        });
-        ui.add_space(6.0);
-        ui.radio_value(
-            &mut self.scope_choice,
-            InitialScope::Limited,
-            t("只常用目录"),
-        );
-        ui.indent("scope_limited_why", |ui| {
-            ui.small(t("只给「我的文档 / 我的图片 / 桌面」出缩略图。别处的图照样在库里、照样搜得到,点进那个目录时再补。"));
-        });
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(t("确定"))
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Self::GRANT_GREEN)
-                    .min_size(egui::vec2(120.0, 30.0))
-                    .corner_radius(6),
-                )
-                .clicked()
-            {
-                *decided = Some(self.scope_choice);
-            }
-            ui.small(t("以后可在 选项 > 全盘快查 改。"));
-        });
-    }
-
-    fn apply_initial_scope(&mut self, choice: InitialScope, scan: bool) {
-        let roots = self
-            .store
-            .apply_initial_scope(choice == InitialScope::Complete);
-        self.scope_ask = false;
-        self.scope_choice = choice;
+    /// 首启范围落账(常用目录档):写 `dir_intent` + 打标记,按需发起首扫。
+    ///
+    /// `scan=false` 用于 `skip_initial_scan` 偏好短路 —— 作用域照样落账
+    /// (不落账派生门是空的,谁都不出缩略图),只是不发起扫描。
+    fn apply_default_scope(&mut self, scan: bool) {
+        let roots = self.store.apply_initial_scope(false);
         if roots.is_empty() {
             return;
         }
@@ -3914,11 +3841,8 @@ impl App {
             self.status = t("已按偏好跳过首扫;派生作用域已落账,可在文件夹管理器里手动扫。").into();
             return;
         }
-        let label = match choice {
-            InitialScope::Complete => t("全盘"),
-            InitialScope::Limited => t("常用目录"),
-        };
-        self.start_scan_roots(roots, label);
+        self.status = t("已默认纳入「文档 / 图片 / 桌面」,正在扫描,可在文件夹管理器调整。").into();
+        self.start_scan_roots(roots, t("常用目录"));
     }
 
     /// 发起安装/启动索引服务(UAC 与等待都在链路线程里,不挡 UI 帧)。
@@ -19987,25 +19911,13 @@ impl eframe::App for App {
             self.face_version_warn = open;
         }
 
-        // 初次设置向导:服务授权说明与首启范围两问合在一窗、分步呈现,
-        // 不再两个框叠在屏幕中央。只欠其一问时仍是单窗样式;
-        // 页序固定:先服务说明(可关可拒),后照片范围(必答一次,无取消)。
+        // 首启只剩一问:全盘快查授权说明窗(作用域已静默取常用目录档,不再追问)。
+        // 可关可拒:关窗 = 没决定,下次启动再问;勾「不再提示」才永久安静。
         #[cfg(windows)]
-        let svc_page_open = self.svc_ask_grant;
-        #[cfg(not(windows))]
-        let svc_page_open = false;
-        if svc_page_open || self.scope_ask {
+        if self.svc_ask_grant {
             let mut open = true;
-            #[cfg_attr(not(windows), allow(unused_mut))]
             let mut decided_svc: Option<SvcWant> = None;
-            let mut decided_scope: Option<InitialScope> = None;
-            let two_pages = svc_page_open && self.scope_ask;
-            let on_scope_page = !svc_page_open || self.wizard_page >= 1;
-            let title = if on_scope_page {
-                t("选择照片范围")
-            } else {
-                t("启用全盘快速查找")
-            };
+            let title = t("启用全盘快速查找");
             // 系统对话框式:屏幕居中、无原生标题条(拖不了就对了);配色自绘,
             // 推荐档绿底,拒绝档深蓝。标题与页码随当前步变化。
             egui::Window::new(title)
@@ -20028,8 +19940,8 @@ impl eframe::App for App {
                         egui::FontId::proportional(17.0),
                         egui::Color32::WHITE,
                     );
-                    // 关闭钮只在服务说明页画:照片范围页必须答一次,不给跳过。
-                    if !on_scope_page {
+                    // 关闭钮:关窗 = 本次没决定,下次启动再问。
+                    {
                         let x_rect = egui::Rect::from_center_size(
                             egui::pos2(hdr.right() - 20.0, hdr.center().y),
                             egui::vec2(28.0, 28.0),
@@ -20061,26 +19973,9 @@ impl eframe::App for App {
                         }
                     }
                     ui.add_space(14.0);
-                    if two_pages {
-                        let step = if on_scope_page { 2 } else { 1 };
-                        ui.small(t_with(
-                            "第 {step} 步,共 2 步",
-                            &[("step", step.to_string())],
-                        ));
-                        ui.add_space(4.0);
-                    }
-                    if on_scope_page {
-                        self.scope_ask_body(ui, &mut decided_scope);
-                    } else {
-                        #[cfg(windows)]
-                        self.svc_grant_body(ui, &mut decided_svc);
-                    }
+                    self.svc_grant_body(ui, &mut decided_svc);
                 });
-            #[cfg(windows)]
-            let svc_decided = decided_svc;
-            #[cfg(not(windows))]
-            let svc_decided: Option<SvcWant> = None;
-            if let Some(g) = svc_decided {
+            if let Some(g) = decided_svc {
                 let checked = self.svc_never_ask;
                 match g {
                     // 没勾「不再提示」的拒绝不算决定:不落意向,下次启动继续问。
@@ -20091,7 +19986,6 @@ impl eframe::App for App {
                             t("本次跳过全盘快查,下次启动会再问(勾选「不再提示」可免打扰)。").into();
                     }
                     g => {
-                        #[cfg(windows)]
                         self.svc_apply_want(g);
                         if matches!(g, SvcWant::No) && checked {
                             let _ = self.store.set_setting("svc_never_ask", "1");
@@ -20102,11 +19996,7 @@ impl eframe::App for App {
                         }
                     }
                 }
-                // 服务一问本会话已答完;向导还有下一页就翻过去。
                 self.svc_ask_grant = false;
-                if self.scope_ask {
-                    self.wizard_page = 1;
-                }
             } else if !open {
                 // 直接关窗 = 还没决定:勾了「不再提示」则尊重落库,否则下次启动再问。
                 if self.svc_never_ask {
@@ -20116,16 +20006,6 @@ impl eframe::App for App {
                             .into();
                 }
                 self.svc_ask_grant = false;
-                if self.scope_ask {
-                    self.wizard_page = 1;
-                }
-            }
-            if let Some(c) = decided_scope {
-                self.apply_initial_scope(c, true);
-            }
-            if !self.svc_ask_grant && !self.scope_ask {
-                // 向导走完:复位页码,下次(重装 / 新库)首启从头开始。
-                self.wizard_page = 0;
             }
         }
 

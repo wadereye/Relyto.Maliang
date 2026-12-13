@@ -535,6 +535,7 @@ pub static EN_TABLE: &[(&str, &str)] = &[
 ("启用 = 装一个开机自动运行的小程序,安装和关闭时各弹一次系统确认框,之后全程在后台工作;选「不用」会断开并移除它。", "Enable = install a small helper that starts at boot; the system asks for confirmation when installing and removing it, then it works quietly in the background. Choosing \"No\" disconnects and removes it."),
 ("启用(推荐)", "Enable (recommended)"),
 ("启用全盘快速查找", "Enable whole-machine instant search"),
+("已默认纳入「文档 / 图片 / 桌面」,正在扫描,可在文件夹管理器调整。", "Documents, Pictures and Desktop were included by default; scanning is running. Adjust anytime in the folder manager."),
 ("启用后台 AI 索引", "Enable background AI indexing"),
 ("启用失败:{e}", "Enable failed: {e}"),
 ("命名", "Name"),

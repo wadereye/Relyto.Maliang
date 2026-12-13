@@ -12,6 +12,10 @@ All user-visible changes are documented here, newest first.
 
 - Stale child processes left over from a previous run are cleaned up at
   startup and no longer compete for foreground resources.
+- First launch no longer asks for a photo scope: Documents, Pictures and
+  Desktop are included by default and scanning starts right away; add more
+  folders in the folder manager. Only one confirmation remains at startup
+  (enabling whole-machine instant search).
 - The automatic face-scan resume at startup now re-checks the idle gate every
   frame instead of checking once, so it is no longer skipped entirely when the
   idle window is missed during launch.

@@ -2194,7 +2194,7 @@ impl Store {
         Ok(())
     }
 
-    /// 首启范围是否已落账(的对话框只答一次)。
+    /// 首启范围是否已落账(落过就不再改默认作用域)。
     pub fn scope_initialized(&self) -> bool {
         self.get_setting("scan_initialized").is_some()
     }
