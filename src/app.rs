@@ -5975,10 +5975,18 @@ impl App {
         std::thread::spawn(move || {
             crate::win::set_current_thread_priority(crate::win::Priority::BelowNormal);
             crate::db::auto_relocate_system_cache();
+            // 旧版"一图一文件"目录吸收进块库;旧落点遗留的块库先并进来。
+            let legacy = crate::thumbs::migrate_legacy_cache(&crate::db::cache_dir());
+            let merged = crate::thumbs::relocate_legacy_blob_dbs();
+            if crate::diag::enabled() {
+                crate::diag::log(
+                    "thumb.blobdb-merge",
+                    &format!("legacy_files={legacy} dbs={merged}"),
+                );
+            }
             if need_gc {
-                let root = crate::db::cache_dir();
-                let _ = crate::thumbs::gc_orphans(&store, &root);
-                let _ = crate::thumbs::gc_missing_tiers(&store, &root);
+                let _ = crate::thumbs::gc_orphans(&store);
+                let _ = crate::thumbs::gc_missing_tiers(&store);
                 let _ = store.set_setting("thumb_gc_v1", "1");
             }
             gctx.request_repaint();

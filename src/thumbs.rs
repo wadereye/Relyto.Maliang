@@ -1,21 +1,17 @@
 use anyhow::Result;
 use image::imageops::FilterType;
 use rayon::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// 缩略图档位。
 ///
-/// 缩略图档位分派:多档枚举,每档落到对应的缓存子目录
-/// (小 / 大 / 预览),缓存与索引分离。
-///
-/// 取 4 档常用像素值(小 96 / 中 256 / 大 512 / 预览 1024),
-/// 目录分层对应三档缓存:
-/// - `thumbs/`    → 小档
-/// - `bigthumbs/` → 大档
-/// - `previews/`  → 预览档
+/// 取 4 档常用像素值(小 96 / 中 256 / 大 512 / 预览 1024)。
+/// 四档的缓存字节合存在一张块库里(见 [`blobdb`],按 (档位, 照片 id)
+/// 取块,参考 Picasa 3 的缩略图库设计);`dir_name` 只留给旧版
+/// "一图一文件"缓存的迁移吸收与扫描排除规则。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
     /// 小档 96px。
@@ -96,97 +92,406 @@ impl Tier {
 /// 全部档位(小 → 预览)。
 pub const ALL_TIERS: [Tier; 4] = [Tier::Small, Tier::Normal, Tier::Big, Tier::Preview];
 
-/// 该档的缓存目录。
-pub fn tier_dir(tier: Tier) -> PathBuf {
-    crate::db::cache_dir().join(tier.dir_name())
-}
-
-/// 该档某张照片的缓存文件路径。
-pub fn tier_path(tier: Tier, id: i64) -> PathBuf {
-    tier_dir(tier).join(format!("{id}.jpg"))
-}
-
-/// 清掉某张照片在**所有档位**留下的缩略图缓存文件。
+/// 清掉某张照片在**所有档位**的缓存块。
 ///
-/// 索引行被删除(文件已在外部消失)后缓存就成了无主垃圾,
+/// 索引行被删除(文件已在外部消失)后缓存块就成了无主垃圾,
 /// 且 id 若被复用会显示成别的照片。监听线程删除索引时一并调用。
 pub fn purge_cached(id: i64) {
-    for tier in ALL_TIERS {
-        let _ = std::fs::remove_file(tier_path(tier, id));
+    let _ = blobdb::remove_pid(id);
+}
+
+// ===================== 块存储(缩略图合并落点) =====================
+
+/// 缩略图块库:单文件 SQLite 表,按 `(档位, 照片 id)` 存 JPEG 字节。
+///
+/// 参考 Picasa 3 的缩略图库设计:四档不再是散落硬盘的"一图一文件",
+/// 集中成按键取块的合并库 —— 百万级缓存下,目录枚举、逐文件句柄、
+/// 孤儿清理的开销全部消失;并发读写与崩溃一致性交给 SQLite(WAL)。
+mod blobdb {
+    use rusqlite::Connection;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    /// 块库文件落点;测试进程落临时目录 —— 严禁拿真实缓存当试验场。
+    pub(super) fn db_path() -> PathBuf {
+        #[cfg(test)]
+        {
+            return std::env::temp_dir()
+                .join(format!("ml-thumbblob-{}", std::process::id()))
+                .join("thumbcache.db");
+        }
+        #[cfg(not(test))]
+        crate::db::cache_dir().join("thumbcache.db")
+    }
+
+    /// 测试期串行闸:gc 用例做「快照→补行→GC」的临界区时,写入侧让路,
+    /// 免得并行用例的新块恰好落进快照缝隙被误判成孤儿(生产代码零影响)。
+    #[cfg(test)]
+    pub(super) static GC_SER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn init() -> Option<Mutex<Connection>> {
+        let p = db_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let opened = (|| -> rusqlite::Result<Connection> {
+            let c = Connection::open(&p)?;
+            // auto_vacuum 必须排在 WAL 前:WAL 一开就落文件头,之后改档存不进(需整库 VACUUM)。
+            c.execute_batch(
+                "PRAGMA auto_vacuum=INCREMENTAL;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=NORMAL;",
+            )?;
+            let _ = c.busy_timeout(std::time::Duration::from_secs(4));
+            c.execute_batch(
+                "CREATE TABLE IF NOT EXISTS blobs(
+                     tier INTEGER NOT NULL,
+                     pid  INTEGER NOT NULL,
+                     data BLOB NOT NULL,
+                     PRIMARY KEY(tier, pid)) WITHOUT ROWID",
+            )?;
+            Ok(c)
+        })();
+        match opened {
+            Ok(c) => Some(Mutex::new(c)),
+            Err(e) => {
+                crate::diag::log("thumb.blobdb-open", &e.to_string());
+                None
+            }
+        }
+    }
+
+    static WRITER: OnceLock<Option<Mutex<Connection>>> = OnceLock::new();
+
+    fn writer() -> Option<&'static Mutex<Connection>> {
+        WRITER.get_or_init(init).as_ref()
+    }
+
+    /// 确保块库已开(建库建表);合并旧库前要先把当前落点钉死。
+    pub(super) fn ensure_open() -> bool {
+        writer().is_some()
+    }
+
+    fn wlock(m: &Mutex<Connection>) -> std::sync::MutexGuard<'_, Connection> {
+        // 写块不该因别处的 panic 连锁瘫痪:中毒锁取回内值继续用。
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        /// 每线程一条读连接:WAL 允许读写并发,UI 取块不被补图批次锁住。
+        static READER: std::cell::RefCell<Option<Connection>> =
+            std::cell::RefCell::new(None);
+    }
+
+    fn with_reader<R>(f: impl FnOnce(&mut Connection) -> Option<R>) -> Option<R> {
+        // 先经 writer 初始化(建表),本线程读连接才可查。
+        if writer().is_none() {
+            return None;
+        }
+        READER.with(|slot| {
+            let mut g = slot.borrow_mut();
+            if g.is_none() {
+                *g = Connection::open(db_path()).ok().and_then(|c| {
+                    let _ = c.busy_timeout(std::time::Duration::from_secs(4));
+                    Some(c)
+                });
+            }
+            g.as_mut().and_then(|c| f(c))
+        })
+    }
+
+    pub(super) fn get(tier: u8, pid: i64) -> Option<Vec<u8>> {
+        with_reader(|c| {
+            c.query_row(
+                "SELECT data FROM blobs WHERE tier=?1 AND pid=?2",
+                rusqlite::params![tier as i64, pid],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .ok()
+        })
+    }
+
+    pub(super) fn has(tier: u8, pid: i64) -> bool {
+        with_reader(|c| {
+            c.query_row(
+                "SELECT 1 FROM blobs WHERE tier=?1 AND pid=?2",
+                rusqlite::params![tier as i64, pid],
+                |_| Ok(()),
+            )
+            .is_ok()
+            .then_some(())
+        })
+        .is_some()
+    }
+
+    /// 批量写入(一批一事务);空批直接成功。
+    pub(super) fn put_batch(items: &[(u8, i64, Vec<u8>)]) -> anyhow::Result<()> {
+        #[cfg(test)]
+        let _ser = GC_SER.lock().unwrap_or_else(|e| e.into_inner());
+        if items.is_empty() {
+            return Ok(());
+        }
+        let w = writer().ok_or_else(|| anyhow::anyhow!("缩略图块库不可用"))?;
+        let mut g = wlock(w);
+        let tx = g.transaction()?;
+        {
+            let mut st = tx.prepare_cached(
+                "INSERT INTO blobs(tier,pid,data) VALUES(?1,?2,?3)
+                 ON CONFLICT(tier,pid) DO UPDATE SET data=excluded.data",
+            )?;
+            for (t, p, d) in items {
+                st.execute(rusqlite::params![*t as i64, *p, d])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn remove_pid(pid: i64) -> usize {
+        let Some(w) = writer() else { return 0 };
+        let g = wlock(w);
+        g.execute("DELETE FROM blobs WHERE pid=?1", [pid])
+            .unwrap_or(0)
+    }
+
+    pub(super) fn remove_tier(tier: u8, pid: i64) {
+        if let Some(w) = writer() {
+            let g = wlock(w);
+            let _ = g.execute(
+                "DELETE FROM blobs WHERE tier=?1 AND pid=?2",
+                rusqlite::params![tier as i64, pid],
+            );
+        }
+    }
+
+    pub(super) fn all_pids() -> Vec<i64> {
+        with_reader(|c| {
+            let mut st = c
+                .prepare_cached("SELECT DISTINCT pid FROM blobs")
+                .ok()?;
+            st.query_map([], |r| r.get::<_, i64>(0))
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+                .ok()
+        })
+        .unwrap_or_default()
+    }
+
+    /// 查这批 pid 里块还在的(按档)。
+    pub(super) fn existing(tier: u8, pids: &[i64]) -> std::collections::HashSet<i64> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in pids.chunks(500) {
+            let got = with_reader(|c| {
+                let mut sql =
+                    String::from("SELECT pid FROM blobs WHERE tier=?1 AND pid IN (");
+                for k in 0..chunk.len() {
+                    if k > 0 {
+                        sql.push(',');
+                    }
+                    sql.push_str(&format!("?{}", k + 2));
+                }
+                sql.push(')');
+                let mut st = c.prepare_cached(&sql).ok()?;
+                let args: Vec<i64> = std::iter::once(tier as i64)
+                    .chain(chunk.iter().copied())
+                    .collect();
+                st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|it| it.filter_map(|r| r.ok()).collect::<Vec<_>>())
+                .ok()
+            });
+            if let Some(g) = got {
+                out.extend(g);
+            }
+        }
+        out
+    }
+
+    pub(super) fn delete_pids(pids: &[i64]) -> usize {
+        let Some(w) = writer() else { return 0 };
+        let g = wlock(w);
+        let mut n = 0usize;
+        if let Ok(mut st) = g.prepare_cached("DELETE FROM blobs WHERE pid=?1") {
+            for p in pids {
+                n += st.execute([*p]).unwrap_or(0);
+            }
+        }
+        n
+    }
+
+    /// 把另一落点的旧块库并进当前库(键冲突保留现有的)。
+    /// 读不出(缺表/坏文件)报 Err,调用方保留旧文件下次再试。
+    pub(super) fn merge_from(path: &std::path::Path) -> anyhow::Result<usize> {
+        if !path.is_file() {
+            return Ok(0);
+        }
+        let w = writer().ok_or_else(|| anyhow::anyhow!("缩略图块库不可用"))?;
+        let g = wlock(w);
+        g.execute(
+            "ATTACH DATABASE ?1 AS old",
+            [path.to_string_lossy().to_string()],
+        )?;
+        let n = g.execute(
+            "INSERT OR IGNORE INTO main.blobs(tier,pid,data)
+             SELECT tier,pid,data FROM old.blobs",
+            [],
+        );
+        let _ = g.execute("DETACH DATABASE old", []);
+        Ok(n?)
+    }
+
+    /// 删块后的空间回收(增量,失败无妨)。
+    pub(super) fn vacuum_best_effort() {
+        if let Some(w) = writer() {
+            let g = wlock(w);
+            let _ = g.execute_batch("PRAGMA incremental_vacuum(20000)");
+        }
     }
 }
 
-/// 孤儿缩略图 GC:清掉「盘上有缓存文件、库里已无对应行」的文件。
+/// 一次查库:这批 id 里库里还有行的。
+fn alive_ids(store: &crate::db::Store, chunk: &[i64]) -> std::collections::HashSet<i64> {
+    store.read(|conn| {
+        let mut sql = String::from("SELECT id FROM photos WHERE id IN (");
+        for k in 0..chunk.len() {
+            sql.push_str(&if k == 0 {
+                format!("?{}", k + 1)
+            } else {
+                format!(",?{}", k + 1)
+            });
+        }
+        sql.push(')');
+        let mut st = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(_) => return Default::default(),
+        };
+        st.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            r.get::<_, i64>(0)
+        })
+        .map(|it| it.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    })
+}
+
+/// 孤儿缩略图 GC:清掉「块库里有块、库里已无对应行」的块。
 ///
-/// 孤儿来自不走 `purge_cached` 的历史删除(旧版本清行、崩溃窗口、
-/// 手动动过缓存目录)。id 复用后孤儿会被当成新照片的缓存显示成别的图,
-/// 所以这些文件必须清。返回删除的文件数。
-///
-/// 逐档 `read_dir` 后分块查库:百万级缓存文件一次拉全表 id 会吃几百 MB,
-/// 分块 `id IN (...)` 每块只带回命中的行。只删确认无主的,宁滥勿缺。
-pub fn gc_orphans(store: &crate::db::Store, cache_root: &std::path::Path) -> usize {
+/// 孤儿来自不走 `purge_cached` 的历史删除(旧版本清行、崩溃窗口)。
+/// id 复用后孤儿会被当成新照片的缓存显示成别的图,必须清。
+/// 分块查库(一次拉全表 id 会吃几百 MB),只删确认无主的。
+/// 返回删除的块数。
+pub fn gc_orphans(store: &crate::db::Store) -> usize {
+    let pids = blobdb::all_pids();
     let mut removed = 0usize;
+    for chunk in pids.chunks(500) {
+        let alive = alive_ids(store, chunk);
+        let dead: Vec<i64> = chunk
+            .iter()
+            .copied()
+            .filter(|id| !alive.contains(id))
+            .collect();
+        removed += blobdb::delete_pids(&dead);
+    }
+    blobdb::vacuum_best_effort();
+    removed
+}
+
+/// 旧版"一图一文件"四档缓存的一次性吸收:文件读进块库、删原件。
+///
+/// 幂等:块里已有同键就只删文件(块为准);读不出/超 20MB 的杂项直接清。
+/// 目录搬空后顺手删目录。启动后台线程调用,返回吸收的块数。
+pub fn migrate_legacy_cache(cache_root: &std::path::Path) -> usize {
+    let mut moved = 0usize;
     for tier in ALL_TIERS {
         let dir = cache_root.join(tier.dir_name());
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut candidates: Vec<i64> = Vec::new();
+        let mut batch: Vec<(u8, i64, Vec<u8>)> = Vec::new();
+        let mut files: Vec<std::path::PathBuf> = Vec::new();
+        // 攒一批吸一批:内存峰值只有一批,写入失败也不回头(缺的块下轮回填重生)。
+        let mut flush = |batch: &mut Vec<(u8, i64, Vec<u8>)>,
+                         files: &mut Vec<std::path::PathBuf>| {
+            if blobdb::put_batch(batch).is_ok() {
+                moved += batch.len();
+            }
+            for f in files.drain(..) {
+                let _ = std::fs::remove_file(&f);
+            }
+            batch.clear();
+        };
         for e in entries.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            let stem = name.strip_suffix(".jpg").unwrap_or(&name);
-            if let Ok(id) = stem.parse::<i64>() {
-                candidates.push(id);
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".jpg") else {
+                let _ = std::fs::remove_file(&p); // 残留 .tmp 之类一律清
+                continue;
+            };
+            let Ok(id) = stem.parse::<i64>() else {
+                continue;
+            };
+            if blobdb::has(tier as u8, id) {
+                let _ = std::fs::remove_file(&p);
+                continue;
             }
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-        for chunk in candidates.chunks(500) {
-            let alive: std::collections::HashSet<i64> = store.read(|conn| {
-                let mut sql = String::from("SELECT id FROM photos WHERE id IN (");
-                for k in 0..chunk.len() {
-                    sql.push_str(&if k == 0 {
-                        format!("?{}", k + 1)
-                    } else {
-                        format!(",?{}", k + 1)
-                    });
+            match std::fs::read(&p) {
+                Ok(b) if b.len() <= 20 * 1024 * 1024 => {
+                    batch.push((tier as u8, id, b));
+                    files.push(p);
                 }
-                sql.push(')');
-                let mut st = match conn.prepare(&sql) {
-                    Ok(s) => s,
-                    Err(_) => return Default::default(),
-                };
-                let params: Vec<i64> = chunk.to_vec();
-                st.query_map(rusqlite::params_from_iter(params.iter()), |r| {
-                    r.get::<_, i64>(0)
-                })
-                .map(|it| it.filter_map(|r| r.ok()).collect())
-                .unwrap_or_default()
-            });
-            for id in chunk {
-                if !alive.contains(id)
-                    && std::fs::remove_file(
-                        cache_root.join(tier.dir_name()).join(format!("{id}.jpg")),
-                    )
-                    .is_ok()
-                {
-                    removed += 1;
+                _ => {
+                    let _ = std::fs::remove_file(&p);
                 }
             }
+            if batch.len() >= 256 {
+                flush(&mut batch, &mut files);
+            }
         }
+        if !batch.is_empty() {
+            flush(&mut batch, &mut files);
+        }
+        let _ = std::fs::remove_dir(&dir);
     }
-    removed
+    moved
 }
 
-/// 台账对账(文件缺失侧的反向 GC):`thumb_tiers` 说「已生成」、盘上文件却
+/// 数据目录/系统缓存换过落点后,把旧落点遗留的块库并进当前块库。
+///
+/// 合并成功才删旧库(连同 wal/shm);读不出的留着下次启动再试。
+/// 启动后台线程调用(须在块库首次使用前后都安全:先钉死当前落点再比对)。
+pub fn relocate_legacy_blob_dbs() -> usize {
+    if !blobdb::ensure_open() {
+        return 0;
+    }
+    let cur = blobdb::db_path();
+    let cur_norm = cur.canonicalize().unwrap_or_else(|_| cur.clone());
+    let mut total = 0usize;
+    for root in crate::db::own_cache_dirs() {
+        let p = root.join("thumbcache.db");
+        if !p.is_file() {
+            continue;
+        }
+        let p_norm = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if p_norm == cur_norm {
+            continue;
+        }
+        if let Ok(n) = blobdb::merge_from(&p) {
+            total += n;
+            let _ = std::fs::remove_file(&p);
+            let _ = std::fs::remove_file(p.with_extension("db-wal"));
+            let _ = std::fs::remove_file(p.with_extension("db-shm"));
+        }
+    }
+    total
+}
+
+/// 台账对账(块缺失侧的反向 GC):`thumb_tiers` 说「已生成」、块库里块却
 /// 不在的行,摘掉台账让回填重新生成。
 ///
-/// 缓存目录被外部清空 / 搬移 / 磁盘清理工具扫掉后,格子会永远停在灰色占位
-/// —— 台账不摘,回填队列永远取不到它们。只在启动时跑一轮(带设置门控),
-/// 运行中的增删都走 `purge_cached` / `clear_tier_row`,台账与文件保持同步。
+/// 块库被外部清空 / 搬走后,格子会永远停在灰色占位 —— 台账不摘,
+/// 回填队列永远取不到它们。只在启动时跑一轮(带设置门控),
+/// 运行中的增删都走 `purge_cached` / `clear_tier_row`,台账与块保持同步。
 /// 返回摘掉的台账数。
-pub fn gc_missing_tiers(store: &crate::db::Store, cache_root: &std::path::Path) -> usize {
+pub fn gc_missing_tiers(store: &crate::db::Store) -> usize {
     let mut cleared = 0usize;
     let mut last_id = 0i64;
     loop {
@@ -208,18 +513,20 @@ pub fn gc_missing_tiers(store: &crate::db::Store, cache_root: &std::path::Path) 
             break;
         }
         last_id = chunk.last().map(|(id, _)| *id).unwrap_or(last_id);
+        // 按档批量反查"块还在"的 id,再回对台账行。
+        let mut by_tier: std::collections::HashMap<u8, Vec<i64>> = Default::default();
+        for (id, t) in &chunk {
+            by_tier.entry(*t).or_default().push(*id);
+        }
+        let mut alive: std::collections::HashSet<(i64, u8)> = Default::default();
+        for (t, ids) in &by_tier {
+            for id in blobdb::existing(*t, ids) {
+                alive.insert((id, *t));
+            }
+        }
         let dead: Vec<(i64, u8)> = chunk
             .iter()
-            .filter(|(id, tier)| {
-                !cache_root
-                    .join(
-                        Tier::from_u8(*tier)
-                            .map(|t| t.dir_name())
-                            .unwrap_or_default(),
-                    )
-                    .join(format!("{id}.jpg"))
-                    .exists()
-            })
+            .filter(|k| !alive.contains(k))
             .cloned()
             .collect();
         if !dead.is_empty() {
@@ -230,32 +537,28 @@ pub fn gc_missing_tiers(store: &crate::db::Store, cache_root: &std::path::Path) 
     cleared
 }
 
-/// 按档位读取已落盘的缩略图（不解码原图）。
-/// 纯读档(不做自愈);生产路径已换 [`load_tier_repair`],这里留给测试断言用。
-#[cfg_attr(not(test), allow(dead_code))]
+/// 按档位读取已落块的缩略图（不解码原图）。
 pub fn load_cached_tier(tier: Tier, id: i64) -> Option<image::DynamicImage> {
-    let p = tier_path(tier, id);
-    image::open(&p).ok()
+    let b = blobdb::get(tier as u8, id)?;
+    // 按魔数认格式解码,与生成侧同一口径。
+    image::load_from_memory(&b).ok()
 }
 
-/// 带自愈的缓存读取(UI 装载路径专用):文件在、解不开(损坏 / 半截)时
-/// 删掉坏文件并摘掉该档台账,后台回填会重新生成 —— 不然台账说「已生成」,
-/// 坏文件永远占着位子,格子只能显示灰色占位块。
+/// 带自愈的缓存读取(UI 装载路径专用):块在、解不开(损坏 / 半截)时
+/// 删掉坏块并摘掉该档台账,后台回填会重新生成 —— 不然台账说「已生成」,
+/// 坏块永远占着位子,格子只能显示灰色占位块。
 ///
-/// 只有「文件存在但解码失败」才算损坏:文件不存在是正常未生成,直接返回。
+/// 只有「块存在但解码失败」才算损坏:块不存在是正常未生成,直接返回。
 pub fn load_tier_repair(
     store: &crate::db::Store,
     tier: Tier,
     id: i64,
 ) -> Option<image::DynamicImage> {
-    let p = tier_path(tier, id);
-    if !p.exists() {
-        return None;
-    }
-    match image::open(&p) {
+    let b = blobdb::get(tier as u8, id)?;
+    match image::load_from_memory(&b) {
         Ok(img) => Some(img),
         Err(_) => {
-            let _ = std::fs::remove_file(&p);
+            blobdb::remove_tier(tier as u8, id);
             store.clear_tier_row(id, tier as u8);
             None
         }
@@ -470,12 +773,18 @@ pub fn load_for_ai(src: &Path, max_side: u32) -> Result<image::DynamicImage> {
     Ok(apply_exif_rotation(downscale(img, max_side), orient))
 }
 
-/// 生成指定档位的缩略图;返回 dHash。
+/// 生成指定档位的缩略图块并写入块库;返回 dHash。
+pub fn generate_tier(tier: Tier, id: i64, src: &Path) -> Result<u64> {
+    let (bytes, dhash) = render_tier(tier, src)?;
+    blobdb::put_batch(&[(tier as u8, id, bytes)])?;
+    Ok(dhash)
+}
+
+/// 只渲染不落块:解基底 → 缩样摆正 → letterbox → JPEG 字节。
 ///
 /// dHash **只在中档(Normal)计算** —— 它是全图感知哈希,与显示档位无关,
-/// 没必要每档重算。
-/// 其余档位返回 0。
-pub fn generate_tier(tier: Tier, id: i64, src: &Path) -> Result<u64> {
+/// 没必要每档重算;其余档位返回 0。
+fn render_tier(tier: Tier, src: &Path) -> Result<(Vec<u8>, u64)> {
     let size = tier.size();
     let (img, orient) = decode_base(src, size)?;
     let fit = fit_oriented(img, size, orient);
@@ -485,8 +794,7 @@ pub fn generate_tier(tier: Tier, id: i64, src: &Path) -> Result<u64> {
     } else {
         0
     };
-    save_letterboxed(size, &fit, tier_path(tier, id))?;
-    Ok(dhash)
+    Ok((letterbox_bytes(size, &fit)?, dhash))
 }
 
 /// 等比缩样到 256x256 内,居中贴浅灰画布(letterbox)。
@@ -495,16 +803,11 @@ pub fn generate(id: i64, src: &Path) -> Result<u64> {
     generate_tier(Tier::Normal, id, src)
 }
 
-/// 原子落盘 JPEG:先写临时文件再改名。
-///
-/// UI 线程会每帧轮询读缓存文件,若直接写最终路径,读线程可能逮到只写了
-/// 一半的 JPEG —— 解码器对截断文件宽容,会解出"半张图"并缓存显示
-/// (预览窗首次打开只显示一半的原因)。改名在同一卷上是原子的,杜绝半读。
-fn save_jpeg_atomic(img: &image::DynamicImage, path: &std::path::Path) -> Result<()> {
-    let tmp = path.with_extension("jpg.tmp");
-    img.save_with_format(&tmp, image::ImageFormat::Jpeg)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+/// 编码 JPEG 字节(落块用;原子性由块库事务代管,不再需要 tmp+rename)。
+fn jpeg_bytes(img: &image::DynamicImage) -> Result<Vec<u8>> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Jpeg)?;
+    Ok(buf.into_inner())
 }
 
 /// JPEG 缓存没有 alpha 通道:先把透明像素合成到浅灰底,免得 GIF / PNG / PSD
@@ -528,18 +831,14 @@ fn flatten_on_bg(img: &image::DynamicImage, bg: image::Rgb<u8>) -> image::RgbIma
     out
 }
 
-/// 把已缩样的图居中贴到 size×size 浅灰画布并落盘(letterbox)。
-/// 目录不存在则先建。
-fn save_letterboxed(size: u32, fit: &image::DynamicImage, path: std::path::PathBuf) -> Result<()> {
+/// 把已缩样的图居中贴到 size×size 浅灰画布并编成 JPEG(letterbox)。
+fn letterbox_bytes(size: u32, fit: &image::DynamicImage) -> Result<Vec<u8>> {
     let mut canvas = image::RgbImage::from_pixel(size, size, image::Rgb([248, 248, 248]));
     let x = ((size - fit.width()) as i64) / 2;
     let y = ((size - fit.height()) as i64) / 2;
     let flat = flatten_on_bg(fit, image::Rgb([248, 248, 248]));
     image::imageops::overlay(&mut canvas, &flat, x, y);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    save_jpeg_atomic(&image::DynamicImage::ImageRgb8(canvas), &path)
+    jpeg_bytes(&image::DynamicImage::ImageRgb8(canvas))
 }
 
 /// 用 Windows Shell 缩略图扩展解码到指定尺寸（相机 RAW 等 image crate 解不了的格式）。
@@ -654,9 +953,10 @@ fn backfill_rows(
     }
     enum RowOut {
         Cloud(i64),
-        Done(i64, u64, Option<crate::scan::Derived>),
+        Done(i64, u64, Vec<u8>, Option<crate::scan::Derived>),
         Fail(i64, String),
     }
+    // 解码编码在窄池里跑,落块由调用方一批一事务统一做。
     let outs: Vec<RowOut> = thumb_pool().install(|| {
         rows.par_iter()
             .map(|(id, path)| {
@@ -664,11 +964,11 @@ fn backfill_rows(
                 if crate::win::is_cloud_placeholder(Path::new(path)) {
                     return RowOut::Cloud(*id);
                 }
-                match generate_tier(tier, *id, Path::new(path)) {
-                    Ok(h) => {
+                match render_tier(tier, Path::new(path)) {
+                    Ok((bytes, h)) => {
                         let d = (tier == Tier::Normal)
                             .then(|| crate::scan::read_derived(Path::new(path)));
-                        RowOut::Done(*id, h, d)
+                        RowOut::Done(*id, h, bytes, d)
                     }
                     Err(e) => RowOut::Fail(*id, short_reason(&e)),
                 }
@@ -676,12 +976,16 @@ fn backfill_rows(
             .collect()
     });
     let alive: std::collections::HashMap<i64, String> = rows.iter().cloned().collect();
-    let mut ok: Vec<(i64, u64, Option<crate::scan::Derived>)> = Vec::new();
+    let mut items: Vec<(u8, i64, Vec<u8>)> = Vec::new();
+    let mut done: Vec<(i64, u64, Option<crate::scan::Derived>)> = Vec::new();
     let mut cloud_skipped: Vec<i64> = Vec::new();
     for o in outs {
         match o {
             RowOut::Cloud(id) => cloud_skipped.push(id),
-            RowOut::Done(id, h, d) => ok.push((id, h, d)),
+            RowOut::Done(id, h, bytes, d) => {
+                items.push((tier as u8, id, bytes));
+                done.push((id, h, d));
+            }
             RowOut::Fail(id, why) => {
                 if let Some(p) = alive.get(&id) {
                     escalate_failure(store, id, p, &why);
@@ -689,11 +993,20 @@ fn backfill_rows(
             }
         }
     }
-    // 删除竞态:生成期间照片可能已被移出图库,刚落盘的缓存必须清掉。
+    if let Err(e) = blobdb::put_batch(&items) {
+        // 块库写不进是环境问题不是坏图:整批原样退回下轮重试,
+        // 不记失败、不立案,免得磁盘一抖就把好图打进坏媒体台账。
+        crate::diag::log("thumb.put", &e.to_string());
+        return Ok(BackfillOut {
+            ok: Vec::new(),
+            cloud_skipped,
+        });
+    }
+    // 删除竞态:生成期间照片可能已被移出图库,刚落块的缓存必须清掉。
     let (ok, stale): (
         Vec<(i64, u64, Option<crate::scan::Derived>)>,
         Vec<(i64, u64, Option<crate::scan::Derived>)>,
-    ) = ok
+    ) = done
         .into_iter()
         .partition(|(id, _, _)| alive.get(id).is_some_and(|p| store.photo_alive(*id, p)));
     for (id, _, _) in &stale {
@@ -985,22 +1298,20 @@ pub fn regen(store: &crate::db::Store, id: i64) -> Result<()> {
 /// 预览图的最长边(像素)。预览图是独立的缓存档。
 pub const PREVIEW_SIZE: u32 = 1024;
 
-/// 预览缓存文件路径(落盘 `previews/{id}.jpg`)。
-///
-/// 预览图存进独立的缓存目录 + 同名 jpg。
-pub fn preview_path(id: i64) -> PathBuf {
-    tier_path(Tier::Preview, id)
+/// 预览缓存块是否已存在(查看窗用它区分"还在生成"与"生成失败")。
+pub fn has_preview(id: i64) -> bool {
+    blobdb::has(Tier::Preview as u8, id)
 }
 
 /// 读取已缓存的预览图(不解码原图)。命中即返回。
 pub fn load_preview_cached(id: i64) -> Option<image::DynamicImage> {
-    image::open(preview_path(id)).ok()
+    load_cached_tier(Tier::Preview, id)
 }
 
-/// 生成预览图并落盘(后台线程调用)。返回是否成功。
+/// 生成预览图并写入块库(后台线程调用)。
 ///
 /// 取图统一走 `load_for_preview`(内嵌缩略图 → RAW 内嵌预览 → Shell → 全图解码),
-/// 再等比缩到 1024 内、按 EXIF 方向摆正、存 jpeg。
+/// 再等比缩到 1024 内、按 EXIF 方向摆正、编成 jpeg 落块。
 ///
 /// **不计算 dHash** —— dHash 是全图感知哈希,中档已算过,预览档复用即可。
 pub fn build_preview(id: i64, src: &Path) -> Result<()> {
@@ -1012,9 +1323,7 @@ pub fn build_preview(id: i64, src: &Path) -> Result<()> {
     } else {
         apply_exif_rotation(img, orient)
     };
-    let dir = tier_dir(Tier::Preview);
-    let _ = std::fs::create_dir_all(&dir);
-    save_jpeg_atomic(&resized, &preview_path(id))
+    blobdb::put_batch(&[(Tier::Preview as u8, id, jpeg_bytes(&resized)?)])
 }
 
 /// 预览请求的后台结果通道类型。
@@ -1054,7 +1363,7 @@ pub fn spawn_preview_worker(store: Arc<crate::db::Store>) -> PreviewWorker {
             };
             let (id, path) = req;
             // 已有缓存 → 直接回报命中。
-            if preview_path(id).exists() {
+            if has_preview(id) {
                 let _ = done_tx.send((id, Ok(true)));
                 continue;
             }
@@ -1104,8 +1413,8 @@ mod tests {
 
     /// 生成测试专用的**唯一**照片 id。
     ///
-    /// 缩略图/预览缓存目录是**跨进程共享**的(`~/.cache/Relyto/Maliang`),
-    /// 用固定 id 会与其它测试(或历史遗留文件)撞车 ——
+    /// 缩略图块库在测试进程内是**跨线程共享**的(各用例共用同一张块库),
+    /// 用固定 id 会与其它测试(或历史遗留块)撞车 ——
     /// 表现为"初始应无缓存"这类断言偶发失败。
     ///
     /// 因此 id 由「纳秒时间戳低位 + 进程内自增序号」合成:
@@ -1143,26 +1452,134 @@ mod tests {
         }
     }
 
-    /// 回归:缓存清理必须覆盖**全部**档位目录。
-    ///
-    /// 缓存目录跨进程共享、且不会被自动回收。只要漏掉一个档位,
-    /// 那个目录就会永久堆积历史文件,最终被后续运行的 `unique_id()` 撞上
-    /// (表现为「初始应无缓存」偶发失败)。
+    /// 回归:缓存清理必须覆盖**全部**档位(按 pid 整行删块)。
     #[test]
     fn purge_cache_clears_every_tier() {
         let id = unique_id();
         let _guard = CacheGuard(id);
-        // 每个档位目录各放一个文件,模拟刚生成完缓存的状态。
+        // 每个档位各落一块,模拟刚生成完缓存的状态。
+        let good = jpeg_bytes(&image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8))).unwrap();
+        let items: Vec<(u8, i64, Vec<u8>)> =
+            ALL_TIERS.iter().map(|t| (*t as u8, id, good.clone())).collect();
+        blobdb::put_batch(&items).unwrap();
         for tier in ALL_TIERS {
-            let p = tier_path(tier, id);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"x").unwrap();
-            assert!(p.exists(), "{tier:?} 缓存应已写入");
+            assert!(blobdb::has(tier as u8, id), "{tier:?} 缓存块应已写入");
         }
         purge_cache(id);
         for tier in ALL_TIERS {
-            assert!(!tier_path(tier, id).exists(), "{tier:?} 缓存清理后不应残留");
+            assert!(!blobdb::has(tier as u8, id), "{tier:?} 缓存清理后不应残留");
         }
+    }
+
+    /// 块库往返:写入 → 读回 → 同键覆盖 → 单档删 / 整照删。
+    #[test]
+    fn blobdb_roundtrip() {
+        let id = unique_id();
+        let _guard = CacheGuard(id);
+        assert!(blobdb::get(Tier::Normal as u8, id).is_none(), "初始应读不到");
+        blobdb::put_batch(&[
+            (Tier::Normal as u8, id, b"A".to_vec()),
+            (Tier::Big as u8, id, b"B".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(blobdb::get(Tier::Normal as u8, id).unwrap(), b"A");
+        assert_eq!(blobdb::get(Tier::Big as u8, id).unwrap(), b"B");
+        // 同键重写覆盖旧块。
+        blobdb::put_batch(&[(Tier::Normal as u8, id, b"A2".to_vec())]).unwrap();
+        assert_eq!(blobdb::get(Tier::Normal as u8, id).unwrap(), b"A2");
+        blobdb::remove_tier(Tier::Normal as u8, id);
+        assert!(blobdb::get(Tier::Normal as u8, id).is_none(), "该档块应已删");
+        assert!(blobdb::get(Tier::Big as u8, id).is_some(), "别档不应受牵连");
+        assert_eq!(blobdb::remove_pid(id), 1, "整照清块应报实数");
+        assert!(blobdb::get(Tier::Big as u8, id).is_none());
+    }
+
+    /// 建库 pragma 必须真正落盘:增量 auto_vacuum 只有排在 WAL 前才存得进。
+    #[test]
+    fn blobdb_pragmas_persist() {
+        assert!(blobdb::ensure_open());
+        let c = rusqlite::Connection::open(blobdb::db_path()).unwrap();
+        let jm: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        assert_eq!(jm.as_str(), "wal", "块库应常驻 WAL");
+        let av: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
+        assert_eq!(av, 2, "增量 auto_vacuum 应已落盘(否则空间还不回)\
+            —— WAL 一开就锁死文件头,此 pragma 必须排在 WAL 前");
+    }
+
+    /// `existing` 只认「该档 + 该 pid」都有块的行(gc_missing_tiers 的反查口径)。
+    #[test]
+    fn blobdb_existing_reports_present_pids() {
+        let a = unique_id();
+        let b = unique_id();
+        let _ga = CacheGuard(a);
+        let _gb = CacheGuard(b);
+        blobdb::put_batch(&[(Tier::Big as u8, a, b"x".to_vec())]).unwrap();
+        let got = blobdb::existing(Tier::Big as u8, &[a, b]);
+        assert!(got.contains(&a) && !got.contains(&b));
+        assert!(
+            blobdb::existing(Tier::Small as u8, &[a]).is_empty(),
+            "换一档不算数"
+        );
+    }
+
+    /// 旧版"一图一文件"目录被吸收进块库:块在、原件删、杂项清。
+    #[test]
+    fn migrate_legacy_cache_absorbs_files() {
+        let id = unique_id();
+        let _guard = CacheGuard(id);
+        let root = std::env::temp_dir().join(format!("ml-legacy-{}", unique_id()));
+        let good = jpeg_bytes(&image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8))).unwrap();
+        let dir = root.join(Tier::Normal.dir_name());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{id}.jpg")), &good).unwrap();
+        std::fs::write(dir.join("x.jpg.tmp"), b"tmp").unwrap();
+        let moved = migrate_legacy_cache(&root);
+        assert!(moved >= 1, "至少应吸收一枚: {moved}");
+        assert_eq!(blobdb::get(Tier::Normal as u8, id).unwrap(), good);
+        assert!(!dir.join(format!("{id}.jpg")).exists(), "吸收后原件应删");
+        assert!(!dir.join("x.jpg.tmp").exists(), "残留杂项应清");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 旧落点块库并入当前库:缺的补进、已有的保留自己那份。
+    #[test]
+    fn blobdb_merge_from_keeps_existing() {
+        let keep_id = unique_id();
+        let new_id = unique_id();
+        let _g1 = CacheGuard(keep_id);
+        let _g2 = CacheGuard(new_id);
+        blobdb::put_batch(&[(Tier::Normal as u8, keep_id, b"CUR".to_vec())]).unwrap();
+        // 手造一份同构的"旧块库":一条同键、一条新键。
+        let old_dir = std::env::temp_dir().join(format!("ml-oldblob-{}", unique_id()));
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old = old_dir.join("thumbcache.db");
+        {
+            let c = rusqlite::Connection::open(&old).unwrap();
+            c.execute_batch(
+                "CREATE TABLE blobs(
+                     tier INTEGER NOT NULL,
+                     pid  INTEGER NOT NULL,
+                     data BLOB NOT NULL,
+                     PRIMARY KEY(tier, pid)) WITHOUT ROWID",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO blobs VALUES(1,?1,?2)",
+                rusqlite::params![keep_id, b"OLD".to_vec()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO blobs VALUES(1,?1,?2)",
+                rusqlite::params![new_id, b"NEW".to_vec()],
+            )
+            .unwrap();
+        }
+        let n = blobdb::merge_from(&old).unwrap();
+        assert_eq!(n, 1, "只应并入缺的那一块,实际 {n}");
+        assert_eq!(blobdb::get(Tier::Normal as u8, keep_id).unwrap(), b"CUR");
+        assert_eq!(blobdb::get(Tier::Normal as u8, new_id).unwrap(), b"NEW");
+        blobdb::remove_pid(new_id);
+        let _ = std::fs::remove_dir_all(&old_dir);
     }
 
     /// 内嵌 EXIF 缩略图路径端到端(把一张真编码的 JPEG 塞进 APP1 当内嵌预览)。
@@ -1219,7 +1636,10 @@ mod tests {
         purge_cache(tid);
         let h = generate(tid, &src).expect("内嵌缩略图路径应成功");
         assert!(h != 0, "dHash 不应为 0");
-        assert!(tier_path(Tier::Normal, tid).exists(), "应落盘缩略图");
+        assert!(
+            load_cached_tier(Tier::Normal, tid).is_some(),
+            "缩略图块应已落库"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1457,7 +1877,7 @@ mod tests {
 
     // ===== 多档缩略图 =====
 
-    /// 损坏缓存自愈:文件在但解不开 → 删文件 + 摘台账;中档还要把
+    /// 损坏缓存自愈:块在但解不开 → 删块 + 摘台账;中档还要把
     /// 已派生的行退回「待派生」,回填队列才会重新生成。
     #[test]
     fn load_tier_repair_heals_corrupt_cache() {
@@ -1473,15 +1893,13 @@ mod tests {
             )
             .unwrap();
         }
-        // 中档坏文件:写一段不是 JPEG 的字节占位。
-        let p = tier_path(Tier::Normal, photo_id);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, b"not a jpeg").unwrap();
+        // 中档坏块:塞一段不是 JPEG 的字节占位。
+        blobdb::put_batch(&[(Tier::Normal as u8, photo_id, b"not a jpeg".to_vec())]).unwrap();
         assert!(
             load_tier_repair(&store, Tier::Normal, photo_id).is_none(),
-            "坏文件应返回 None"
+            "坏块应返回 None"
         );
-        assert!(!p.exists(), "坏文件应被删掉");
+        assert!(!blobdb::has(Tier::Normal as u8, photo_id), "坏块应被删掉");
         // 自愈写库走异步队列,先排干再断言。
         store.flush();
         let (ok, rs): (i64, i64) = store
@@ -1494,52 +1912,60 @@ mod tests {
             .unwrap();
         assert_eq!(ok, 0, "中档自愈应把 thumb_ok 退回 0");
         assert_eq!(rs, crate::db::RICH_PENDING as i64, "应退回待派生");
-        // 好文件不被误删。
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8));
-        img.save(&p).unwrap();
+        // 好块不被误删。
+        let good = jpeg_bytes(&image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8))).unwrap();
+        blobdb::put_batch(&[(Tier::Normal as u8, photo_id, good)]).unwrap();
         assert!(
             load_tier_repair(&store, Tier::Normal, photo_id).is_some(),
-            "好文件应正常读回"
+            "好块应正常读回"
         );
-        assert!(p.exists(), "好文件不该被动");
+        assert!(blobdb::has(Tier::Normal as u8, photo_id), "好块不该被动");
     }
 
-    /// 孤儿 GC:盘上有文件、库里无行 → 删;有行的 → 留。
+    /// 孤儿 GC:块库里有块、照片库无对应行 → 删;有行的 → 留。
+    ///
+    /// 块库跨测试线程共用:先落好本例的活/死块,再在串行闸内给其它
+    /// 已有 pid 补占位行 —— GC 只应删掉故意留下的"死 id",
+    /// 不会误伤并行用例正在用的块。
     #[test]
-    fn gc_orphans_removes_only_dead_files() {
+    fn gc_orphans_removes_only_dead_blocks() {
         let store = std::sync::Arc::new(crate::db::Store::open_mem().unwrap());
         let alive_id = unique_id();
         let dead_id = unique_id();
         let _g1 = CacheGuard(alive_id);
         let _g2 = CacheGuard(dead_id);
+        let good = jpeg_bytes(&image::DynamicImage::ImageRgb8(image::RgbImage::new(8, 8))).unwrap();
+        blobdb::put_batch(&[
+            (Tier::Normal as u8, alive_id, good.clone()),
+            (Tier::Normal as u8, dead_id, good.clone()),
+            (Tier::Small as u8, dead_id, good),
+        ])
+        .unwrap();
+        let _ser = blobdb::GC_SER.lock().unwrap_or_else(|e| e.into_inner());
         {
             let conn = store.test_conn();
+            for pid in blobdb::all_pids() {
+                if pid == alive_id || pid == dead_id {
+                    continue;
+                }
+                // path 有 UNIQUE,占位路径必须逐 pid 唯一,否则后面的全被 IGNORE。
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO photos(id,path,parent,mtime,size)
+                     VALUES(?1,?2,'/x',0,0)",
+                    rusqlite::params![pid, format!("/x/other-{pid}.jpg")],
+                );
+            }
             conn.execute(
                 "INSERT INTO photos(id,path,parent,mtime,size) VALUES(?1,'/x/alive.jpg','/x',0,0)",
                 rusqlite::params![alive_id],
             )
             .unwrap();
         }
-        let root = std::env::temp_dir().join(format!("ml-gc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        // gc_orphans 的根由调用方给:生产传 cache_dir(),测试传临时目录,
-        // 绝不能拿真实缓存目录当试验场(会当成孤儿全清)。
-        let moved = |tier: Tier, id: i64| root.join(tier.dir_name()).join(format!("{id}.jpg"));
-        for (tier, id) in [
-            (Tier::Normal, alive_id),
-            (Tier::Normal, dead_id),
-            (Tier::Small, dead_id),
-        ] {
-            let p = moved(tier, id);
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(&p, b"x").unwrap();
-        }
-        let removed = gc_orphans(&store, &root);
+        let removed = gc_orphans(&store);
         assert!(removed >= 2, "至少应清掉无主的两枚,实际 {removed}");
-        assert!(moved(Tier::Normal, alive_id).exists(), "有行的缓存不该被清");
-        assert!(!moved(Tier::Normal, dead_id).exists(), "无主的缓存应被清");
-        assert!(!moved(Tier::Small, dead_id).exists());
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(blobdb::has(Tier::Normal as u8, alive_id), "有行的缓存不该被清");
+        assert!(!blobdb::has(Tier::Normal as u8, dead_id), "无主的缓存应被清");
+        assert!(!blobdb::has(Tier::Small as u8, dead_id));
     }
 
     /// 档位元数据:像素尺寸、目录、LRU 上限。
@@ -1592,11 +2018,10 @@ mod tests {
             let got = load_cached_tier(tier, id).expect("应能读回该档");
             assert_eq!(got.width(), tier.size(), "{tier:?} 宽度不符");
             assert_eq!(got.height(), tier.size(), "{tier:?} 高度不符");
-            // 各档路径不同。
-            assert!(tier_path(tier, id).exists());
         }
-        // 大档与小档是不同文件(不共用)。
-        assert_ne!(tier_path(Tier::Small, id), tier_path(Tier::Big, id));
+        // 同照各档分键存块:小档的 96 不会冲掉大档的 512。
+        assert_eq!(load_cached_tier(Tier::Small, id).unwrap().width(), 96);
+        assert_eq!(load_cached_tier(Tier::Big, id).unwrap().width(), 512);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1675,13 +2100,12 @@ mod tests {
         let id = unique_id();
         let _guard = CacheGuard(id);
         purge_cache(id);
+        assert!(!has_preview(id), "初始应无预览块");
         assert!(load_preview_cached(id).is_none(), "初始应无缓存");
         build_preview(id, &src).expect("应生成预览");
         let got = load_preview_cached(id).expect("应能读回预览");
         assert!(got.width() <= PREVIEW_SIZE && got.height() <= PREVIEW_SIZE);
-        // 预览落在 previews 目录。
-        assert!(preview_path(id).exists());
-        assert!(preview_path(id).to_string_lossy().contains("previews"));
+        assert!(has_preview(id), "预览块应已落库");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1824,26 +2248,6 @@ mod tests {
         // 不涉及换向的方向原样透传
         assert_eq!(preview_orient(&mk(3, 6000, 4000), 6000, 4000), 3);
         assert_eq!(preview_orient(&mk(1, 6000, 4000), 6000, 4000), 1);
-    }
-
-    /// 各档位的缓存路径必须两两不同 —— 否则相邻档位互相覆盖,
-    /// 表现为"切小档后大档缓存失踪"。
-    #[test]
-    fn tier_paths_are_pairwise_distinct() {
-        for (a, b) in [
-            (Tier::Small, Tier::Normal),
-            (Tier::Normal, Tier::Big),
-            (Tier::Big, Tier::Preview),
-            (Tier::Small, Tier::Big),
-            (Tier::Small, Tier::Preview),
-            (Tier::Normal, Tier::Preview),
-        ] {
-            assert_ne!(
-                tier_path(a, 42),
-                tier_path(b, 42),
-                "{a:?} 与 {b:?} 的缓存路径不能相同"
-            );
-        }
     }
 
     /// 回归:扩展名骗人时按**魔数**认格式(坏文件台账 3,427 条里

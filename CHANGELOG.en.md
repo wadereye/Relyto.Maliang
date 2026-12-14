@@ -38,6 +38,13 @@ All user-visible changes are documented here, newest first.
   the decoder now produces half-, quarter-, or eighth-size output directly,
   making the first load and generation of very large photos noticeably faster.
 
+**Cache**
+
+- The four thumbnail tiers now live in one consolidated block-storage file
+  instead of one small file per photo: hundreds of thousands of tiny cache
+  files on a large library collapse into a single tidy file. The old
+  per-file cache is absorbed automatically at startup.
+
 **Video playback**
 
 - Closing the video player now stops the audio client and releases the

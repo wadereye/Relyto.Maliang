@@ -1764,7 +1764,7 @@ impl App {
                 } else {
                     t("(预览加载失败:格式不支持或解码出错)")
                 });
-            } else if crate::thumbs::preview_path(id).exists() {
+            } else if crate::thumbs::has_preview(id) {
                 ui.label(t("(预览加载失败)"));
             } else {
                 ui.horizontal(|ui| {
