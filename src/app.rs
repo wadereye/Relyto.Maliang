@@ -1070,7 +1070,6 @@ pub struct App {
     #[cfg(feature = "ai")]
     face_resume_at: Option<std::time::Instant>,
     /// 开机续扫/对账/缓存维护推迟到空闲后发起。
-    #[cfg(feature = "ai")]
     deferred_startup: bool,
     #[cfg(feature = "ai")]
     face_version_checked: bool,
@@ -3506,7 +3505,6 @@ impl App {
             face_scope_common,
             #[cfg(feature = "ai")]
             face_resume_at: None,
-            #[cfg(feature = "ai")]
             deferred_startup: false,
             #[cfg(feature = "ai")]
             face_version_checked: false,
