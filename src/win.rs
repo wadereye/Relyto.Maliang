@@ -1403,8 +1403,8 @@ pub const MAIN_WINDOW_TITLE: &str = "Relyto.Maliang";
 
 /// 单实例守卫:存活期间本进程握有单实例权。
 /// 提前 drop 等于让出单实例权,调用方须一路持有到 main 结束。
+#[cfg(windows)]
 pub struct InstanceGuard {
-    #[cfg(windows)]
     _handle: windows::Win32::Foundation::HANDLE,
 }
 
