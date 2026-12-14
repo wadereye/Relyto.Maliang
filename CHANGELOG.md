@@ -4,7 +4,10 @@
 English version: [CHANGELOG.en.md](./CHANGELOG.en.md)。  
 全量能力清单见 [README.zh-CN.md](./README.zh-CN.md)。
 
-## 未发布
+## 0.3.3（2026-12-14）
+
+本版本收拢缓存与启动体验：四档缩略图合并为单文件块存储，
+首启不再弹范围窗；并集中消除启动后的卡顿、空跑与资源残留。
 
 ### 变更
 

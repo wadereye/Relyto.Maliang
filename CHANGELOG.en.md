@@ -4,7 +4,12 @@ All user-visible changes are documented here, newest first.
 中文版见 [CHANGELOG.md](./CHANGELOG.md)；the full feature list is in
 [README.md](./README.md).
 
-## Unreleased
+## 0.3.3 (2026-12-14)
+
+This release consolidates caching and first-launch experience: the four
+thumbnail tiers now live in a single block-storage file, and first launch
+no longer asks for a photo scope. It also removes post-startup stalls,
+idle work and leftover resources.
 
 ### Changed
 
